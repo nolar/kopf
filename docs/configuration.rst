@@ -862,6 +862,13 @@ The default value covers roughly a minute of attempts before giving up.
 Once the retries are over (if disabled, immediately on error), the API errors
 escalate and are then handled according to :ref:`error-throttling`.
 
+Peering is an exception: temporary networking, HTTP 429, and HTTP 5xx errors
+do not stop the operator. In the peering observer, such errors while cleaning
+dead peers or touching expired peers are logged and retried on the next peering
+event. In the keep-alive, such errors while updating the operator's own record
+are logged and retried after 1 second. Authentication, authorization, and other
+errors still stop the operator.
+
 This value can be an arbitrary collection or iterable object (even infinite):
 only ``iter()`` is called on every new retrying cycle, no other protocols
 are required; however, make sure that it is re-iterable for multiple uses:
