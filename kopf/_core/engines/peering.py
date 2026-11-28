@@ -42,15 +42,26 @@ import random
 from collections.abc import Iterable
 from typing import Any, NewType, NoReturn, cast
 
+import aiohttp
 import iso8601
 
 from kopf._cogs.aiokits import aiotasks, aiotime, aiotoggles
-from kopf._cogs.clients import patching
+from kopf._cogs.clients import errors, patching
 from kopf._cogs.configs import configuration
 from kopf._cogs.helpers import hostnames
 from kopf._cogs.structs import bodies, patches, references
 
 logger = logging.getLogger(__name__)
+
+# HTTP 401 and 403 are excluded on purpose: 401 escalates only after re-authentication fails,
+# and 403 means missing permissions, which waiting does not fix.
+PEERING_TEMPORARY_ERRORS = (
+    aiohttp.ClientConnectionError,
+    aiohttp.ClientPayloadError,
+    errors.APIServerError,
+    errors.APITooManyRequestsError,
+    TimeoutError,
+)
 
 Identity = NewType('Identity', str)
 
@@ -132,8 +143,12 @@ async def process_peering_event(
     prio_peers = [peer for peer in live_peers if peer.priority > settings.peering.priority]
     same_peers = [peer for peer in live_peers if peer.priority == settings.peering.priority]
 
+    where = f"in {namespace!r}" if namespace else "cluster-wide"
     if autoclean and dead_peers:
-        await clean(peers=dead_peers, settings=settings, resource=resource, namespace=namespace)
+        try:
+            await clean(peers=dead_peers, settings=settings, resource=resource, namespace=namespace)
+        except PEERING_TEMPORARY_ERRORS as e:
+            logger.warning(f"Cleaning the dead peers {where} failed; will retry later: {e!r}")
 
     if conflicts_found is None:
         pass
@@ -162,12 +177,15 @@ async def process_peering_event(
     delays = [(peer.deadline - now).total_seconds() for peer in same_peers + prio_peers]
     unslept = await aiotime.sleep(delays, wakeup=stream_pressure)
     if unslept is None and delays:
-        await touch(
-            identity=identity,
-            settings=settings,
-            resource=resource,
-            namespace=namespace,
-        )
+        try:
+            await touch(
+                identity=identity,
+                settings=settings,
+                resource=resource,
+                namespace=namespace,
+            )
+        except PEERING_TEMPORARY_ERRORS as e:
+            logger.warning(f"Touching the expired peers {where} failed; will retry later: {e!r}")
 
 
 async def keepalive(
@@ -180,14 +198,22 @@ async def keepalive(
     """
     An ever-running coroutine to regularly send our own keep-alive status for the peers.
     """
+    where = f"in {namespace!r}" if namespace else "cluster-wide"
     try:
         while True:
-            await touch(
-                identity=identity,
-                settings=settings,
-                resource=resource,
-                namespace=namespace,
-            )
+            try:
+                await touch(
+                    identity=identity,
+                    settings=settings,
+                    resource=resource,
+                    namespace=namespace,
+                )
+            except PEERING_TEMPORARY_ERRORS as e:
+                # Never retry instantly: the request's own retries can be disabled.
+                logger.warning(f"Keeping the peering alive {where} failed; "
+                               f"will retry in 1 second: {e!r}")
+                await asyncio.sleep(1)
+                continue
 
             # How often do we update. Keep limited to avoid k8s api flooding.
             # Should be slightly less than the lifetime, enough for a patch request to finish.
