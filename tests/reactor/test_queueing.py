@@ -225,7 +225,7 @@ async def test_garbage_collection_of_streams(
     while worker_pool.worker.call_count < unique:
         await asyncio.sleep(0)  # give control to the loop
     streams = worker_pool.streams
-    signaller = worker_pool.signaller
+    guard = worker_pool.streams_guard
 
     # The mutable(!) streams dict is now populated with the objects' streams.
     assert len(streams) != 0  # usually 1, but can be 2+ if it is fast enough.
@@ -241,8 +241,8 @@ async def test_garbage_collection_of_streams(
         settings.queueing.idle_timeout +  # idling on empty queues.
         1.0)  # the code itself takes time: add a max tolerable delay.
     with contextlib.suppress(asyncio.TimeoutError):
-        async with signaller:
-            await asyncio.wait_for(signaller.wait_for(lambda: not streams), timeout=allowed_timeout)
+        async with guard:
+            await asyncio.wait_for(guard.wait_for(lambda: not streams), timeout=allowed_timeout)
 
     # The mutable(!) streams dict is now empty, i.e. garbage-collected.
     assert len(streams) == 0
