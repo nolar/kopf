@@ -269,8 +269,8 @@ class WorkerPool(contextlib.AbstractAsyncContextManager[Any]):
         # Tell all the workers to finish now. Wake them up if they are waiting in the queue-getting.
         # The finalizing workers will ignore the extra EOS, before they remove their stream anyway.
         for stream in list(self.streams.values()):
+            stream.backlog.put_nowait((None, EOS.token))
             stream.pressure.set()  # interrupt current sleeps, if any.
-            await stream.backlog.put((None, EOS.token))
 
         # Wait for the queues to be depleted, but only if there are some workers running.
         # Continue with the tasks termination if the timeout is reached, no matter the queues.
@@ -306,13 +306,13 @@ class WorkerPool(contextlib.AbstractAsyncContextManager[Any]):
         uid = get_uid(raw_event)
         try:
             # Feed the worker, as fast as possible, no extra activities.
+            self.streams[uid].backlog.put_nowait((mode, raw_event))
             self.streams[uid].pressure.set()  # interrupt current sleeps, if any.
-            await self.streams[uid].backlog.put((mode, raw_event))
         except KeyError:
             # Start the worker, and feed it initially. Starting can be moderately slow.
             self.streams[uid] = Stream(backlog=asyncio.Queue(), pressure=asyncio.Event())
+            self.streams[uid].backlog.put_nowait((mode, raw_event))
             self.streams[uid].pressure.set()  # interrupt current sleeps, if any.
-            await self.streams[uid].backlog.put((mode, raw_event))
             await self.scheduler.spawn(
                 name=f'worker for {uid}',
                 coro=self.worker(uid))
