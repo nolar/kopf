@@ -25,7 +25,10 @@ These errors are not exposed to the users, and the users cannot catch them
 with ``except:`` clauses. The users can only see these errors in the logs
 as the reasons of failures. However, the errors are exposed to other packages.
 """
+import datetime
+import email.utils
 import json
+import math
 from collections.abc import Collection
 from typing import Literal, TypedDict
 
@@ -36,6 +39,55 @@ import aiohttp
 # Plus a little hope that no sensitive information usually goes in the leading 256 characters.
 # It is not a guarantee, but reduces the probabilities of undesired consequences.
 TEXT_ERROR_MAX_SIZE = 256
+
+
+def get_retry_delay(
+        *,
+        backoff: float,
+        retry_after: int | None,
+        enforce_retry_after: bool,
+        max_retry_after: float | None,
+) -> float:
+    """
+    Apply a server-suggested delay to a local backoff.
+
+    The server-suggested delay is limited by ``max_retry_after`` (unless ``None``),
+    so that a misinterpreted or misparsed server response cannot stall the operator.
+    """
+    if retry_after is None:
+        return backoff
+    delay: float = retry_after
+    if max_retry_after is not None:
+        delay = max(0, min(delay, max_retry_after))
+    if enforce_retry_after:
+        return delay
+    return max(backoff, delay)
+
+
+def parse_retry_after(value: str | float | None) -> int | None:
+    """
+    Parse Retry-After seconds or an HTTP date without disrupting recovery.
+
+    The ``Retry-After`` header comes as a string: either seconds or an HTTP date.
+    The ``details.retryAfterSeconds`` field of the payload comes as a JSON number.
+    """
+    if value is None:
+        return None
+
+    try:
+        seconds = float(str(value))
+    except (TypeError, ValueError):
+        try:
+            retry_at = email.utils.parsedate_to_datetime(str(value))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=datetime.UTC)
+        seconds = (retry_at - datetime.datetime.now(datetime.UTC)).total_seconds()
+
+    if not math.isfinite(seconds):
+        return None
+    return max(0, math.ceil(seconds))
 
 
 class RawStatusCause(TypedDict):
@@ -107,6 +159,27 @@ class APIError(Exception):
     @property
     def details(self) -> RawStatusDetails | None:
         return self._payload.get('details') if isinstance(self._payload, dict) else None
+
+    @property
+    def retry_after(self) -> int | None:
+        """
+        The server-suggested delay before retrying, in seconds, if any.
+
+        The ``Retry-After`` header is the new style and has priority.
+        The ``details.retryAfterSeconds`` field of the payload is the old style,
+        used only if the header is absent or invalid.
+        """
+        header = next((
+            value
+            for name, value in self._headers.items()
+            if name.lower() == "retry-after"
+        ), None)
+        retry_after = parse_retry_after(header)
+        if retry_after is not None:
+            return retry_after
+        details = self.details
+        return parse_retry_after(
+            details.get("retryAfterSeconds") if isinstance(details, dict) else None)
 
 
 class APIClientError(APIError):  # all 4xx

@@ -560,7 +560,17 @@ class NetworkingSettings:
     If ``False``, the error backoff is used if longer than the retry-after.
 
     Regardless of the setting, the retry-after is always the minimum backoff
-    (the request attempt never awaits shorter than what the server asked for).
+    (the request attempt never awaits shorter than what the server asked for),
+    up to ``max_retry_after``.
+    """
+
+    max_retry_after: float | None = 5 * 60
+    """
+    The longest server-suggested retry-after to obey (in seconds).
+
+    Longer retry-after values are reduced to this limit, so that misinterpreted
+    or misparsed server responses cannot stall the operator. This should not
+    happen normally. ``None`` disables the limit.
     """
 
     trust_env: bool = False
