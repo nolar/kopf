@@ -137,7 +137,7 @@ class WorkerPool(contextlib.AbstractAsyncContextManager[Any]):
                                             exception_handler=self.workers_exception_handler)
         self.watcher_task = asyncio.current_task()
         self.worker_error: BaseException | None = None
-        self.signaller = asyncio.Condition()
+        self.streams_guard = asyncio.Condition()
         self.streams: dict[UID, Stream] = {}
 
     async def __aexit__(
@@ -198,8 +198,9 @@ class WorkerPool(contextlib.AbstractAsyncContextManager[Any]):
         Such early exiting saves system resources (RAM) in big clusters with low
         activity, since we do not keep a worker task for every dormant object.
         """
-        backlog = self.streams[uid].backlog
-        pressure = self.streams[uid].pressure
+        stream = self.streams[uid]
+        backlog = stream.backlog
+        pressure = stream.pressure
         exit_asap = False  # but consume the pending queue nevertheless, so that nothing is lost
         try:
             while True:
@@ -218,14 +219,16 @@ class WorkerPool(contextlib.AbstractAsyncContextManager[Any]):
                     # possible that the timeout happens while the queue is filled: depending on
                     # the order in which the coro-tasks are checked once control returns to asyncio.
                     # As a workaround, we double-check the queue and exit only if it is truly empty;
-                    # if not, run as normally. IMPORTANT: There MUST be NO async/await-code between
-                    # "break" and "finally", so that the queue is not populated again.
+                    # if not, run normally. The backlog check & key removal must be atomic, so that
+                    # no event is fed in between & lost. New events go to a new stream & worker.
                     # TODO: LATER: Test the described scenario. I have found no ways to simulate
                     #  a timeout while the queue is filled—neither with pure Python nor with mocks.
-                    if backlog.empty():
-                        break
-                    else:
-                        continue
+                    async with self.streams_guard:
+                        if backlog.empty():
+                            del self.streams[uid]  # only this worker removes its own stream
+                            break
+                        else:
+                            continue
 
                 # Exit gracefully and immediately on the end-of-stream marker sent by the watcher.
                 if isinstance(raw_event, EOS):
@@ -252,33 +255,33 @@ class WorkerPool(contextlib.AbstractAsyncContextManager[Any]):
 
         finally:
             # On an exception, a break, or a success, notify the caller & garbage-collect our queue.
-            # The queue must not be left in the queue dict without a task handling this queue.
-            try:
-                del self.streams[uid]
-            except KeyError:
-                pass  # already absent
+            # The queue must not be left in the streams dict without a task handling this queue.
+            # If already removed above, the uid might be re-taken by a new stream: keep it intact.
+            async with self.streams_guard:
+                if self.streams.get(uid) is stream:
+                    del self.streams[uid]
 
-            # Notify the depletion routine about the changes in the workers'/streams' overall state.
-            # * This must happen STRICTLY AFTER the removal from the streams[], and
-            # * This must happen A MOMENT BEFORE the job ends, within the scheduler's close_timeout.
-            async with self.signaller:
-                self.signaller.notify_all()
+                # Notify the depletion routine about the changes in the workers'/streams' state.
+                # * This must happen STRICTLY AFTER the removal from the streams[], and
+                # * This must happen A MOMENT BEFORE the job ends.
+                self.streams_guard.notify_all()
 
     async def wait_for_depletion(self, *, timeout: float | None) -> None:
 
         # Tell all the workers to finish now. Wake them up if they are waiting in the queue-getting.
         # The finalizing workers will ignore the extra EOS, before they remove their stream anyway.
-        for stream in list(self.streams.values()):
-            stream.backlog.put_nowait((None, EOS.token))
-            stream.pressure.set()  # interrupt current sleeps, if any.
+        async with self.streams_guard:
+            for stream in list(self.streams.values()):
+                stream.backlog.put_nowait((None, EOS.token))
+                stream.pressure.set()  # interrupt current sleeps, if any.
 
         # Wait for the queues to be depleted, but only if there are some workers running.
         # Continue with the tasks termination if the timeout is reached, no matter the queues.
         # NB: the scheduler check is for mocked workers in tests; otherwise, the streams are enough.
-        async with self.signaller:
+        async with self.streams_guard:
             try:
                 await asyncio.wait_for(
-                    self.signaller.wait_for(lambda: not self.streams or self.scheduler.empty()),
+                    self.streams_guard.wait_for(lambda: not self.streams or self.scheduler.empty()),
                     timeout=timeout)
             except TimeoutError:
                 pass  # if not depleted as configured, proceed with what's left and let it fail
@@ -303,16 +306,21 @@ class WorkerPool(contextlib.AbstractAsyncContextManager[Any]):
             return
 
         # Multiplex the raw events to per-resource workers/queues. Start the new ones if needed.
+        # The lookup & the creation must be atomic, so there is only one stream & worker per uid.
         uid = get_uid(raw_event)
-        try:
+        async with self.streams_guard:
+            stream = self.streams.get(uid)
+            spawn_needed = stream is None
+            if stream is None:
+                stream = Stream(backlog=asyncio.Queue(), pressure=asyncio.Event())
+                self.streams[uid] = stream
+
             # Feed the worker, as fast as possible, no extra activities.
-            self.streams[uid].backlog.put_nowait((mode, raw_event))
-            self.streams[uid].pressure.set()  # interrupt current sleeps, if any.
-        except KeyError:
-            # Start the worker, and feed it initially. Starting can be moderately slow.
-            self.streams[uid] = Stream(backlog=asyncio.Queue(), pressure=asyncio.Event())
-            self.streams[uid].backlog.put_nowait((mode, raw_event))
-            self.streams[uid].pressure.set()  # interrupt current sleeps, if any.
+            stream.backlog.put_nowait((mode, raw_event))
+            stream.pressure.set()  # interrupt current sleeps, if any.
+
+        # Start the worker for the new stream. Starting can be moderately slow.
+        if spawn_needed:
             await self.scheduler.spawn(
                 name=f'worker for {uid}',
                 coro=self.worker(uid))
