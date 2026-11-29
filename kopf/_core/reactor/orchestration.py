@@ -70,6 +70,7 @@ class Ensemble:
     operator_paused: aiotoggles.ToggleSet
     peering_missing: aiotoggles.Toggle
     conflicts_found: dict[EnsembleKey, aiotoggles.Toggle] = dataclasses.field(default_factory=dict)
+    records_expired: dict[EnsembleKey, aiotoggles.Toggle] = dataclasses.field(default_factory=dict)
     indexing_blocks: dict[EnsembleKey, aiotoggles.Toggle] = dataclasses.field(default_factory=dict)
 
     # Multidimensional tasks -- one for every combination of relevant dimensions.
@@ -82,6 +83,7 @@ class Ensemble:
                 frozenset(self.peering_tasks) |
                 frozenset(self.pinging_tasks) |
                 frozenset(self.conflicts_found) |
+                frozenset(self.records_expired) |
                 frozenset(self.indexing_blocks))
 
     def get_tasks(self, keys: Container[EnsembleKey]) -> Collection[aiotasks.Task]:
@@ -90,7 +92,9 @@ class Ensemble:
                 for key, task in tasks.items() if key in keys}
 
     def get_conflict_flags(self, keys: Container[EnsembleKey]) -> Collection[aiotoggles.Toggle]:
-        return {toggle for key, toggle in self.conflicts_found.items() if key in keys}
+        return {toggle
+                for toggles in [self.conflicts_found, self.records_expired]
+                for key, toggle in toggles.items() if key in keys}
 
     def get_indexing_flags(self, keys: Container[EnsembleKey]) -> Collection[aiotoggles.Toggle]:
         return {toggle for key, toggle in self.indexing_blocks.items() if key in keys}
@@ -101,7 +105,7 @@ class Ensemble:
             for key in set(d):
                 if key in keys:
                     del d[key]
-        for d in [self.conflicts_found, self.indexing_blocks]:
+        for d in [self.conflicts_found, self.records_expired, self.indexing_blocks]:
             for key in set(d):
                 if key in keys:
                     del d[key]
@@ -294,6 +298,15 @@ async def spawn_missing_peerings(
                 is_preactivated = settings.peering.mandatory
                 conflicts_found = await ensemble.operator_paused.make_toggle(is_preactivated, name=what)
                 ensemble.conflicts_found[dkey] = conflicts_found
+
+            # The toggle is owned by the keep-alive only and survives its restarts, so that
+            # a respawned keep-alive cannot unpause an operator with its record still expired.
+            record_expired = ensemble.records_expired.get(dkey)
+            if record_expired is None:
+                record_expired = await ensemble.operator_paused.make_toggle(
+                    name=f"own record expired in {what}")
+                ensemble.records_expired[dkey] = record_expired
+
             if keepalive_missing:
                 ensemble.pinging_tasks[dkey] = aiotasks.create_guarded_task(
                     name=f"peering keep-alive for {what}", logger=logger, cancellable=True,
@@ -301,7 +314,8 @@ async def spawn_missing_peerings(
                         namespace=namespace,
                         resource=resource,
                         settings=settings,
-                        identity=identity))
+                        identity=identity,
+                        record_expired=record_expired))
             if observer_missing:
                 ensemble.peering_tasks[dkey] = aiotasks.create_guarded_task(
                     name=f"peering observer for {what}", logger=logger, cancellable=True,

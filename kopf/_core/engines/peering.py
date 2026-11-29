@@ -194,26 +194,51 @@ async def keepalive(
         resource: references.Resource,
         identity: Identity,
         settings: configuration.OperatorSettings,
+        record_expired: aiotoggles.Toggle,
 ) -> NoReturn:
     """
     An ever-running coroutine to regularly send our own keep-alive status for the peers.
+
+    If our record cannot be renewed within its lifetime, other operators consider
+    us dead and can take over. To prevent handling the same resources together,
+    the operator is paused until the record is renewed again.
     """
     where = f"in {namespace!r}" if namespace else "cluster-wide"
+    loop = asyncio.get_running_loop()
+
+    # Other operators consider our record dead (or absent) after this moment and can take over.
+    expires_at = loop.time() + settings.peering.lifetime
     try:
         while True:
+            attempted_at = loop.time()  # no later than the record's `lastseen`, set in touch()
+
+            # While our record is alive, cut the touching at its expiry. Once expired and paused,
+            # keep touching for as long as it takes, to resume as soon as the API recovers.
+            deadline = asyncio.timeout_at(None if record_expired.is_on() else expires_at)
             try:
-                await touch(
-                    identity=identity,
-                    settings=settings,
-                    resource=resource,
-                    namespace=namespace,
-                )
+                async with deadline:
+                    await touch(
+                        identity=identity,
+                        settings=settings,
+                        resource=resource,
+                        namespace=namespace,
+                    )
             except PEERING_TEMPORARY_ERRORS as e:
+                if deadline.expired():
+                    logger.warning(f"Keeping the peering alive {where} did not succeed within "
+                                   f"the peering lifetime; pausing the operator: {e!r}")
+                    await record_expired.turn_to(True)
+                else:
+                    logger.warning(f"Keeping the peering alive {where} failed; "
+                                   f"will retry in 1 second: {e!r}")
                 # Never retry instantly: the request's own retries can be disabled.
-                logger.warning(f"Keeping the peering alive {where} failed; "
-                               f"will retry in 1 second: {e!r}")
                 await asyncio.sleep(1)
                 continue
+
+            expires_at = attempted_at + settings.peering.lifetime
+            if record_expired.is_on():
+                logger.info(f"Keeping the peering alive {where} has recovered; resuming.")
+                await record_expired.turn_to(False)
 
             # How often do we update. Keep limited to avoid k8s api flooding.
             # Should be slightly less than the lifetime, enough for a patch request to finish.

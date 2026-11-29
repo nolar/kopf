@@ -4,6 +4,7 @@ from unittest import mock
 import aiohttp
 import pytest
 
+from kopf._cogs.aiokits.aiotoggles import Toggle
 from kopf._cogs.clients.errors import APIForbiddenError, APIServerError, \
                                       APITooManyRequestsError, APIUnauthorizedError
 from kopf._core.engines.peering import keepalive
@@ -40,7 +41,8 @@ async def test_background_task_runs(mocker, settings, assert_logs, namespaced_pe
     settings.peering.lifetime = 33
     with pytest.raises(StopInfiniteCycleException):
         await keepalive(settings=settings, identity='id',
-                        resource=namespaced_peering_resource, namespace='namespace')
+                        resource=namespaced_peering_resource, namespace='namespace',
+                        record_expired=Toggle())
 
     assert randint_mock.call_count == 3  # only to be sure that we test the right thing
     assert sleep_mock.call_count == 3
@@ -67,7 +69,8 @@ async def test_temporary_errors_in_touching_are_retried_soon(
     settings.peering.lifetime = 33
     with pytest.raises(StopInfiniteCycleException):
         await keepalive(settings=settings, identity='id',
-                        resource=namespaced_peering_resource, namespace='namespace')
+                        resource=namespaced_peering_resource, namespace='namespace',
+                        record_expired=Toggle())
 
     assert [call.args[0] for call in sleep_mock.call_args_list[:3]] == [1, 1, 33 - 7]
     assert touch_mock.call_count == 4
@@ -86,7 +89,8 @@ async def test_other_errors_in_touching_escalate(
 
     with pytest.raises(type(exc)):
         await keepalive(settings=settings, identity='id',
-                        resource=namespaced_peering_resource, namespace='namespace')
+                        resource=namespaced_peering_resource, namespace='namespace',
+                        record_expired=Toggle())
 
     assert not sleep_mock.called
     assert touch_mock.call_count == 2
