@@ -4,9 +4,9 @@ import pytest
 
 from kopf._cogs.clients.auth import APIContext, authenticated
 from kopf._cogs.clients.errors import APIClientError, APIConflictError, APIError, \
-                                      APIForbiddenError, APINotFoundError, \
-                                      APIServerError, APITooManyRequestsError, \
-                                      APIUnprocessableEntityError, check_response
+                                      APIForbiddenError, APINotFoundError, APIServerError, \
+                                      APITooManyRequestsError, APIUnprocessableEntityError, \
+                                      check_response, get_reconnect_backoff
 
 
 @authenticated
@@ -60,6 +60,31 @@ def test_exception_without_payload():
 def test_exception_retry_after(headers, payload, expected):
     exc = APIError(payload, status=429, headers=headers)
     assert exc.retry_after == expected
+
+
+@pytest.mark.parametrize(
+    'base, previous, retry_after, enforce, max_retry_after, expected',
+    [
+        pytest.param(5, 0, None, False, 300, (5, 5), id='first'),
+        pytest.param(5, 5, None, False, 300, (10, 10), id='growing'),
+        pytest.param(5, 10, None, False, 300, (10, 10), id='at-growth-limit'),
+        pytest.param(20, 0, None, False, 300, (20, 20), id='base-above-growth-limit'),
+        pytest.param(0, 0, None, False, 300, (0.1, 0.1), id='minimum'),
+        pytest.param(5, 0, 0, True, 300, (5, 0.1), id='enforced-zero-minimum'),
+        pytest.param(5, 0, 999999, True, 60, (5, 60), id='configured-limit'),
+        pytest.param(5, 0, 999999, True, None, (5, 999999), id='no-limit'),
+    ],
+)
+def test_reconnect_backoff(
+        base, previous, retry_after, enforce, max_retry_after, expected):
+    actual = get_reconnect_backoff(
+        base=base,
+        previous=previous,
+        retry_after=retry_after,
+        enforce_retry_after=enforce,
+        max_retry_after=max_retry_after,
+    )
+    assert actual == expected
 
 
 def test_exception_with_dict_payload():

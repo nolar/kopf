@@ -1,9 +1,11 @@
 import asyncio
+import json
 import textwrap
 
 import aiohttp.web
 import pytest
 
+from kopf._cogs.clients import api as api_module
 from kopf._cogs.clients.api import delete, get, patch, post, request, stream
 from kopf._cogs.clients.errors import APIError
 
@@ -103,6 +105,36 @@ async def test_parsing_in_streams(kmock, method, settings, logger):
     assert kmock[0].url.path == '/url'
     assert kmock[0].data == {'fake': 'payload'}
     assert kmock[0].headers['fake'] == 'headers'  # and other system headers
+
+
+async def test_established_stream_disconnect_escalates(
+        kmock, mocker, settings, logger):
+    kmock['get', '/url'] << b''
+
+    async def broken_lines(*args, **kwargs):
+        yield b'{"fake": "result1"}'
+        raise aiohttp.ClientPayloadError("incomplete payload")
+
+    mocker.patch.object(api_module, 'iter_jsonlines', side_effect=broken_lines)
+
+    items = []
+    with pytest.raises(aiohttp.ClientPayloadError):
+        async for item in stream(url='/url', settings=settings, logger=logger):
+            items.append(item)
+
+    assert items == [{'fake': 'result1'}]
+
+
+async def test_established_stream_with_a_truncated_event_escalates(
+        kmock, settings, logger):
+    kmock['get', '/url'] << b'{"fake": "result1"}\n{"fake":'
+
+    items = []
+    with pytest.raises(json.JSONDecodeError):
+        async for item in stream(url='/url', settings=settings, logger=logger):
+            items.append(item)
+
+    assert items == [{'fake': 'result1'}]
 
 
 @pytest.mark.parametrize('fn, method', [

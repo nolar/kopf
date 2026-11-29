@@ -342,6 +342,28 @@ The server-side timeouts are unpredictable; they can be 10 seconds or
 
 ``settings.watching.reconnect_backoff`` (seconds) is a backoff interval between
 watching requests --- to prevent API flooding in case of errors or disconnects.
+After consecutive temporary errors (HTTP 404, 429, 5xx, or failures to connect),
+the interval doubles on every error up to 10 seconds (or up to the configured
+interval if it is longer), and is reset by the next watched event.
+Repeated error recovery always waits at least 0.1 seconds, even if
+``reconnect_backoff`` is set to zero, to prevent a busy retry loop.
+A server-suggested retry-after from an error event, or from a watch request
+after its finite request retries are exhausted, controls the reconnect delay
+(see :ref:`api-retrying` and ``settings.networking.enforce_retry_after``),
+with the same ``settings.networking.max_retry_after`` limit as all other retries.
+An enforced zero retry-after is raised to the minimum 0.1-second reconnect delay
+to prevent a busy loop. A retry-after returned while the watch request still has
+retries left is waited inside the request, where
+``settings.watching.inactivity_timeout`` can end the wait and reconnect earlier.
+The expiry of ``settings.watching.client_timeout`` or
+``settings.watching.server_timeout`` and the disconnects of a stream that has
+already delivered events (including a truncated final event) are not errors:
+Kopf resumes the stream from the last seen resource version without growing
+the error backoff. A stream that ends or sends malformed data before its first
+event is an error and is retried with the backoff. After such an error,
+Kopf also resumes from the last seen resource version, so the objects deleted
+meanwhile still arrive as deletion events. Only "410 Gone" or a pause start
+over with a new listing.
 The same interval is used before reconciling a batch of watching or peering tasks
 that have exited unexpectedly without an error. Tasks that exit during the same
 interval are reconciled together when it ends.
@@ -868,6 +890,13 @@ dead peers or touching expired peers are logged and retried on the next peering
 event. In the keep-alive, such errors while updating the operator's own record
 are logged and retried after 1 second. Authentication, authorization, and other
 errors still stop the operator.
+
+The watch-streams are an exception: they never give up on temporary errors
+(networking, HTTP 429, HTTP 5xx, and HTTP 404) and reconnect after a backoff.
+An HTTP response with code 401 triggers the re-authentication as usual
+(see :doc:`/authentication`). Authentication or authorization errors received
+inside an established watch stream, HTTP 403 responses, and other errors
+still escalate and stop the operator.
 
 This value can be an arbitrary collection or iterable object (even infinite):
 only ``iter()`` is called on every new retrying cycle, no other protocols

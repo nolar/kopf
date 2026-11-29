@@ -19,7 +19,9 @@ They would not be needed if the client library were natively asynchronous.
 """
 import asyncio
 import contextlib
+import dataclasses
 import enum
+import json
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import cast
@@ -33,9 +35,6 @@ from kopf._cogs.structs import bodies, references
 
 logger = logging.getLogger(__name__)
 
-HTTP_TOO_MANY_REQUESTS_CODE = 429
-DEFAULT_RETRY_DELAY_SECONDS = 1
-
 
 class WatchingError(Exception):
     """
@@ -43,9 +42,24 @@ class WatchingError(Exception):
     """
 
 
+class MalformedEventError(Exception):
+    """Raised when a watch event is valid JSON but has no usable event structure."""
+
+
 class Bookmark(enum.Enum):
     """ Special marks sent in the stream among raw events. """
     LISTED = enum.auto()  # the listing is over, now streaming.
+
+
+@dataclasses.dataclass
+class StreamPosition:
+    """
+    The last resource version of a consistent stream, to resume it after a temporary failure.
+
+    It is known only after a complete initial listing (or initial-events bookmark). Without it,
+    the stream starts over with a new listing, so that no unchanged objects are missed.
+    """
+    resource_version: str | None = None
 
 
 async def infinite_watch(
@@ -69,9 +83,12 @@ async def infinite_watch(
     how = ' (paused)' if operator_paused is not None and operator_paused.is_on() else ''
     where = f'in {namespace!r}' if namespace is not None else 'cluster-wide'
     logger.debug(f"Starting the watch-stream for {resource} {where}{how}.")
+    error_backoff: float = 0
+    position = StreamPosition()
     try:
         while _iterations is None or _iterations > 0:  # equivalent to `while True` in non-test mode
             _iterations = None if _iterations is None else _iterations - 1
+            backoff = settings.watching.reconnect_backoff
             async with streaming_block(
                 namespace=namespace,
                 resource=resource,
@@ -82,15 +99,44 @@ async def infinite_watch(
                     resource=resource,
                     namespace=namespace,
                     operator_pause_waiter=operator_pause_waiter,
+                    position=position,
                 )
                 try:
                     async for raw_event in stream:
+                        # A watched event (not a listed one) means the stream is healthy again.
+                        if not isinstance(raw_event, Bookmark) and raw_event['type'] is not None:
+                            error_backoff = 0
                         yield raw_event
-                except errors.APITooManyRequestsError as ex:
+
+                    # The stream ended normally: on "410 Gone" or a pause. Start over with a listing.
+                    position = StreamPosition()
+                except (aiohttp.ClientConnectionError,
+                        aiohttp.ClientPayloadError,
+                        json.JSONDecodeError,
+                        MalformedEventError,
+                        errors.APINotFoundError,
+                        errors.APITooManyRequestsError,
+                        errors.APIServerError,
+                        TimeoutError) as e:
                     # If it has escalated after all the retries, go back to trying anyway.
                     # This stream is not allowed to fail, unlike other regular requests.
-                    pass
-            await asyncio.sleep(settings.watching.reconnect_backoff)
+                    # The position is kept: the stream resumes where it was, without a listing,
+                    # so that the objects deleted meanwhile still arrive as "DELETED" events.
+                    # Authentication & authorization errors are not retried here: they escalate,
+                    # so that the operator is restarted as a whole with fresh credentials.
+                    # Consecutive errors double the backoff up to a limit, but the server's
+                    # retry-after is obeyed the same way as for the regular API requests.
+                    retry_after = e.retry_after if isinstance(e, errors.APIError) else None
+                    error_backoff, backoff = errors.get_reconnect_backoff(
+                        base=backoff,
+                        previous=error_backoff,
+                        retry_after=retry_after,
+                        enforce_retry_after=settings.networking.enforce_retry_after,
+                        max_retry_after=settings.networking.max_retry_after,
+                    )
+                    logger.warning(f"Watch-stream for {resource} {where} failed; "
+                                   f"reconnecting in {backoff}s: {e!r}")
+            await asyncio.sleep(backoff)
     finally:
         logger.debug(f"Stopping the watch-stream for {resource} {where}.")
 
@@ -160,30 +206,30 @@ async def continuous_watch(
         resource: references.Resource,
         namespace: references.Namespace,
         operator_pause_waiter: aiotasks.Future,
+        position: StreamPosition | None = None,
 ) -> AsyncIterator[Bookmark | bodies.RawEvent]:
+    position = position if position is not None else StreamPosition()
 
     # NB: it must remain None for the server-side initial streaming.
-    resource_version: str | None = None
-    in_initial_streaming: bool = settings.watching.initial_streaming
+    resource_version: str | None = position.resource_version
+    resuming = resource_version is not None
+    in_initial_streaming: bool = settings.watching.initial_streaming and not resuming
 
     # First, list the resources in chunks, and get the list's resource version.
     # Simulate the events with type "None" event - used in detection of causes.
-    if not settings.watching.initial_streaming:
-        try:
-            async for chunk, resource_version in fetching.fetch_objs(
-                logger=logger,
-                settings=settings,
-                resource=resource,
-                namespace=namespace,
-            ):
-                for obj in chunk:
-                    yield {'type': None, 'object': obj}
-                del chunk  # optional optimization: keep only one chunk in memory
-
-        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError):
-            return
+    if not settings.watching.initial_streaming and not resuming:
+        async for chunk, resource_version in fetching.fetch_objs(
+            logger=logger,
+            settings=settings,
+            resource=resource,
+            namespace=namespace,
+        ):
+            for obj in chunk:
+                yield {'type': None, 'object': obj}
+            del chunk  # optional optimization: keep only one chunk in memory
 
         # Notify the watcher that the initial listing is over, even if there was nothing yielded.
+        position.resource_version = resource_version
         yield Bookmark.LISTED
 
     # Repeat through disconnects of the watch as long as the resource version is valid (no errors).
@@ -200,25 +246,54 @@ async def continuous_watch(
             operator_pause_waiter=operator_pause_waiter,
         )) as stream:
             async for raw_input in stream:
+                if (not isinstance(raw_input, dict)
+                        or 'type' not in raw_input
+                        or 'object' not in raw_input):
+                    raise MalformedEventError(f"Malformed watch event: {raw_input!r}")
                 raw_type = raw_input['type']
                 raw_object = raw_input['object']
 
-                # "410 Gone" is for the "resource version too old" error, we must restart watching.
-                # The resource versions are lost by k8s after a few minutes (5 as per the docs).
-                # The error occurs when there is nothing happening for a few minutes. It is normal.
-                if raw_type == 'ERROR' and cast(bodies.RawError, raw_object)['code'] == 410:
-                    where = f'in {namespace!r}' if namespace is not None else 'cluster-wide'
-                    logger.debug(f"Restarting the watch-stream for {resource} {where}.")
-                    return  # out of the regular stream, to the infinite stream.
-
-                # Other watch errors should be fatal for the operator.
                 if raw_type == 'ERROR':
+                    if not isinstance(raw_object, dict):
+                        raise MalformedEventError(f"Malformed watch error event: {raw_input!r}")
+                    status = cast(errors.RawStatus, raw_object)
+                    code = status.get('code')
+                    if not isinstance(code, int) or isinstance(code, bool):
+                        raise MalformedEventError(f"Malformed watch error event: {raw_input!r}")
+
+                    # "410 Gone" is for the "resource version too old" error: restart watching.
+                    # The resource versions are lost by k8s after a few minutes (5 as per the docs).
+                    # It occurs when there is nothing happening for a few minutes. It is normal.
+                    if code == 410:
+                        where = f'in {namespace!r}' if namespace is not None else 'cluster-wide'
+                        logger.debug(f"Restarting the watch-stream for {resource} {where}.")
+                        return  # out of the regular stream, to the infinite stream.
+
+                    # "429 Too Many Requests" and "5xx" are temporary server-side failures (e.g.,
+                    # while the API server re-initializes its storage). "404 Not Found" happens
+                    # when a CRD is deleted before the orchestrator stops this watcher. Escalate
+                    # them as API errors, so that the infinite stream reconnects with a backoff.
+                    if code == 404:
+                        raise errors.APINotFoundError(status, status=code, headers={})
+                    if code == 429:
+                        raise errors.APITooManyRequestsError(status, status=code, headers={})
+                    if 500 <= code < 600:
+                        raise errors.APIServerError(status, status=code, headers={})
+
+                    # Other watch errors (including authentication & authorization) are fatal,
+                    # so that the operator is restarted with fresh credentials & permissions.
                     raise WatchingError(f"Error in the watch-stream: {raw_object}")
 
                 # Ensure that the event is something we understand and can handle.
                 if raw_type not in ['ADDED', 'MODIFIED', 'DELETED', 'BOOKMARK']:
                     logger.warning(f"Ignoring an unsupported event type: {raw_input!r}")
                     continue
+                if not isinstance(raw_object, dict):
+                    raise MalformedEventError(f"Malformed watch event: {raw_input!r}")
+                metadata = raw_object.get('metadata', {})
+                if not isinstance(metadata, dict) or not isinstance(
+                        metadata.get('resourceVersion', ''), str):
+                    raise MalformedEventError(f"Malformed watch event: {raw_input!r}")
 
                 # While in the initial streaming, enforce Kopf's convention for type=None:
                 # this is used for skipping such initial events: process_discovered_resource_event()
@@ -232,8 +307,9 @@ async def continuous_watch(
                         yield Bookmark.LISTED
 
                 # Keep the latest seen resource version to continue the stream on disconnects.
-                body = cast(bodies.RawBody, raw_object)
-                resource_version = body.get('metadata', {}).get('resourceVersion', resource_version)
+                resource_version = metadata.get('resourceVersion', resource_version)
+                if not in_initial_streaming:
+                    position.resource_version = resource_version
 
                 # Yield normal events to the consumer. Errors are already filtered out.
                 yield cast(bodies.RawEvent, raw_input)
@@ -275,10 +351,13 @@ async def watch_objs(
         params['fieldSelector'] = field_selector
     if shard_selector:
         params['shardSelector'] = shard_selector
+
+    server_timeout = settings.watching.server_timeout
+    client_timeout = settings.watching.client_timeout
     if since is not None:
         params['resourceVersion'] = since
-    if settings.watching.server_timeout is not None:
-        params['timeoutSeconds'] = str(settings.watching.server_timeout)
+    if server_timeout is not None:
+        params['timeoutSeconds'] = str(server_timeout)
     if since is None and settings.watching.initial_streaming:
         # NB: strictly in initial watch-streams, not in continuations/reconnections.
         params['sendInitialEvents'] = 'true'
@@ -296,26 +375,54 @@ async def watch_objs(
     # within the window, asyncio.timeout() cancels the outer task and we log & return.
     # NB: never yield inside asyncio.timeout(): the consumer's processing time would count
     # as inactivity, and the cancellation would hit the consumer, not this generator (PEP 789).
-    try:
-        async with contextlib.aclosing(api.stream(
-                url=resource.get_url(namespace=namespace, params=params),
-                logger=logger,
-                settings=settings,
-                stopper=operator_pause_waiter,
-                timeout=aiohttp.ClientTimeout(
-                    total=settings.watching.client_timeout,
-                    sock_connect=connect_timeout,
-                ),
-        )) as stream:
-            while True:
-                async with asyncio.timeout(settings.watching.inactivity_timeout):
+    # The expired client-side or server-side timeouts and the disconnects of a stream that has
+    # already delivered events (including a truncated final event) are normal: the caller continues
+    # from the last resource version. A stream that fails before its first event is escalated,
+    # to reconnect with a backoff: e.g. a proxy closing every response cannot cause a busy loop.
+    where = f'in {namespace!r}' if namespace is not None else 'cluster-wide'
+    started = asyncio.get_running_loop().time()
+    received = False
+
+    def has_expired() -> bool:
+        elapsed = asyncio.get_running_loop().time() - started
+        return any(limit is not None and limit > 0 and elapsed >= limit
+                   for limit in [client_timeout, server_timeout])
+
+    async with contextlib.aclosing(api.stream(
+            url=resource.get_url(namespace=namespace, params=params),
+            logger=logger,
+            settings=settings,
+            stopper=operator_pause_waiter,
+            timeout=aiohttp.ClientTimeout(
+                total=client_timeout,
+                sock_connect=connect_timeout,
+            ),
+    )) as stream:
+        while True:
+            timeout = asyncio.timeout(settings.watching.inactivity_timeout)
+            try:
+                async with timeout:
                     try:
                         raw_input = await anext(stream)
                     except StopAsyncIteration:
+                        if not received and not operator_pause_waiter.done():
+                            if not has_expired():
+                                raise aiohttp.ClientPayloadError(
+                                    "Watch-stream ended before its first event.")
+                            logger.debug(f"Watch-stream for {resource} {where} has expired, "
+                                         f"reconnecting.")
                         break
-                yield raw_input
-    except TimeoutError:
-        where = f'in {namespace!r}' if namespace is not None else 'cluster-wide'
-        logger.debug(f"Watch-stream for {resource} {where} is inactive, reconnecting.")
-    except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError):
-        pass
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError,
+                    json.JSONDecodeError, TimeoutError) as e:
+                if timeout.expired():
+                    logger.debug(f"Watch-stream for {resource} {where} is inactive, reconnecting.")
+                elif has_expired():
+                    logger.debug(f"Watch-stream for {resource} {where} has expired, reconnecting.")
+                elif received:
+                    logger.debug(f"Watch-stream for {resource} {where} is disconnected, "
+                                 f"reconnecting: {e!r}")
+                else:
+                    raise
+                break
+            received = True
+            yield raw_input

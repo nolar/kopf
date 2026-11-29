@@ -40,6 +40,10 @@ import aiohttp
 # It is not a guarantee, but reduces the probabilities of undesired consequences.
 TEXT_ERROR_MAX_SIZE = 256
 
+# The limits of the growing backoff in the indefinite reconnect loops, in seconds.
+MIN_RECONNECT_BACKOFF = 0.1
+MAX_RECONNECT_BACKOFF = 10
+
 
 def get_retry_delay(
         *,
@@ -62,6 +66,32 @@ def get_retry_delay(
     if enforce_retry_after:
         return delay
     return max(backoff, delay)
+
+
+def get_reconnect_backoff(
+        *,
+        base: float,
+        previous: float,
+        retry_after: int | None,
+        enforce_retry_after: bool,
+        max_retry_after: float | None,
+) -> tuple[float, float]:
+    """
+    Calculate the next growing backoff and the actual server-aware delay.
+
+    The growing backoff never exceeds the limit, unless the base itself is above it.
+    The server-suggested delay is limited as in all other retries. The final delay
+    never drops below the minimum, so that an enforced zero does not cause a busy loop.
+    """
+    base = max(MIN_RECONNECT_BACKOFF, base)
+    current = min(max(MAX_RECONNECT_BACKOFF, base), previous * 2 or base)
+    delay = get_retry_delay(
+        backoff=current,
+        retry_after=retry_after,
+        enforce_retry_after=enforce_retry_after,
+        max_retry_after=max_retry_after,
+    )
+    return current, max(MIN_RECONNECT_BACKOFF, delay)
 
 
 def parse_retry_after(value: str | float | None) -> int | None:
