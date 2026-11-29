@@ -65,6 +65,7 @@ async def test_empty_insights_cause_no_adjustments(
     assert not ensemble.peering_tasks
     assert not ensemble.pinging_tasks
     assert not ensemble.conflicts_found
+    assert not ensemble.records_expired
 
 
 async def test_new_resources_and_namespaces_spawn_new_tasks(
@@ -97,6 +98,9 @@ async def test_new_resources_and_namespaces_spawn_new_tasks(
     assert set(ensemble.peering_tasks) == {peer1, peer2}
     assert set(ensemble.pinging_tasks) == {peer1, peer2}
     assert set(ensemble.conflicts_found) == {peer1, peer2}
+    assert set(ensemble.records_expired) == {peer1, peer2}
+    assert all(toggle in ensemble.operator_paused for toggle in ensemble.records_expired.values())
+    assert all(toggle.is_off() for toggle in ensemble.records_expired.values())
 
 
 async def test_gone_resources_and_namespaces_stop_running_tasks(
@@ -128,6 +132,7 @@ async def test_gone_resources_and_namespaces_stop_running_tasks(
     r2ns1_task = ensemble.watcher_tasks[r2ns1]
     r2ns2_task = ensemble.watcher_tasks[r2ns2]
     r2ns1_indexed = await ensemble.operator_indexed.make_toggle(name='r2ns1')
+    gone_expiry_toggles = {toggle for key, toggle in ensemble.records_expired.items() if key != peer1}
     ensemble.indexing_blocks[r2ns1] = r2ns1_indexed
 
     insights.watched_resources.discard(r2)
@@ -145,6 +150,8 @@ async def test_gone_resources_and_namespaces_stop_running_tasks(
     assert set(ensemble.peering_tasks) == {peer1}
     assert set(ensemble.pinging_tasks) == {peer1}
     assert set(ensemble.conflicts_found) == {peer1}
+    assert set(ensemble.records_expired) == {peer1}
+    assert not any(toggle in ensemble.operator_paused for toggle in gone_expiry_toggles)
     assert r1ns2_task.cancelled()
     assert r2ns1_task.cancelled()
     assert r2ns2_task.cancelled()
@@ -209,6 +216,7 @@ async def test_cluster_tasks_continue_running_on_namespace_deletion(
     assert set(ensemble.peering_tasks) == {peerN}
     assert set(ensemble.pinging_tasks) == {peerN}
     assert set(ensemble.conflicts_found) == {peerN}
+    assert set(ensemble.records_expired) == {peerN}
     assert not r1nsN_task.cancelled()
     assert not r2nsN_task.cancelled()
     assert not r1nsN_task.done()
@@ -236,6 +244,7 @@ async def test_no_peering_tasks_with_no_peering_resources(
     assert not ensemble.peering_tasks
     assert not ensemble.pinging_tasks
     assert not ensemble.conflicts_found
+    assert not ensemble.records_expired
 
 
 async def test_paused_with_mandatory_peering_but_absent_peering_resource(
@@ -626,6 +635,7 @@ async def test_orchestrator_restarts_only_the_finished_peering_task(
     first: dict[str, asyncio.Task] = {}
     first_conflict: aiotoggles.Toggle | None = None
     calls = {'observer': 0, 'keepalive': 0}
+    keepalive_expiry_toggles: list[aiotoggles.Toggle] = []
     spawned_tasks: set[asyncio.Task] = set()
     respawned = asyncio.Event()
     original_adjust = orchestration.adjust_tasks
@@ -644,7 +654,8 @@ async def test_orchestrator_restarts_only_the_finished_peering_task(
     async def watcher(**kwargs) -> None:
         await run('observer')
 
-    async def keepalive(**kwargs) -> None:
+    async def keepalive(*, record_expired: aiotoggles.Toggle, **kwargs) -> None:
+        keepalive_expiry_toggles.append(record_expired)
         await run('keepalive')
 
     async def adjust(*, ensemble: Ensemble, **kwargs) -> None:
@@ -699,6 +710,11 @@ async def test_orchestrator_restarts_only_the_finished_peering_task(
         # The shared toggle survives, so the restart cannot unpause a paused operator.
         assert captured_ensemble.conflicts_found[dkey] is first_conflict
         assert first_conflict in operator_paused
+
+        # The keep-alive's own toggle survives too, and every keep-alive instance gets it.
+        first_expiry = captured_ensemble.records_expired[dkey]
+        assert first_expiry in operator_paused
+        assert keepalive_expiry_toggles == [first_expiry] * calls['keepalive']
     finally:
         runner.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -796,6 +812,7 @@ async def test_missing_peering_task_is_spawned_without_touching_its_sibling(
     )
     first = {kind: task_map[dkey] for kind, task_map in tasks.items()}
     first_conflict = ensemble.conflicts_found[dkey]
+    first_expiry = ensemble.records_expired[dkey]
 
     # One task of the pair is gone, as if it had exited and been recycled.
     gone = tasks[missing].pop(dkey)
@@ -814,6 +831,7 @@ async def test_missing_peering_task_is_spawned_without_touching_its_sibling(
     assert tasks[sibling][dkey] is first[sibling]
     assert not first[sibling].done()
     assert ensemble.conflicts_found[dkey] is first_conflict
+    assert ensemble.records_expired[dkey] is first_expiry
 
 
 @pytest.mark.parametrize('finished', ['observer', 'keepalive'])
