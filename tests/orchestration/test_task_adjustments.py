@@ -216,13 +216,18 @@ async def test_cluster_tasks_continue_running_on_namespace_deletion(
 
 
 async def test_no_peering_tasks_with_no_peering_resources(
-        settings, ensemble):
+        settings, ensemble, kmock):
 
     settings.peering.mandatory = False
     insights = Insights()
     r1 = Resource(group='group1', version='version1', plural='plural1', namespaced=True)
     insights.watched_resources.add(r1)
     insights.namespaces.add('ns1')
+    kmock['list', r1, kmock.namespace('ns1')] << {
+        'metadata': {'resourceVersion': '100'},
+        'items': [],
+    }
+    kmock['watch', r1, kmock.namespace('ns1')] << (lambda: asyncio.sleep(999),)
 
     await adjust_tasks(
         processor=processor,
