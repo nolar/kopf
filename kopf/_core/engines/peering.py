@@ -62,6 +62,16 @@ PEERING_TEMPORARY_ERRORS = (
     errors.APITooManyRequestsError,
     TimeoutError,
 )
+# Unlike the observer, the keep-alive retries 403 in place: it is life-long and pauses the operator
+# before its record expires, and 403 can be temporary, e.g. during cluster upgrades.
+KEEPALIVE_TEMPORARY_ERRORS = PEERING_TEMPORARY_ERRORS + (errors.APIForbiddenError,)
+KEEPALIVE_PAUSE_SAFETY_MARGIN = 10.0
+KEEPALIVE_RETRY_BACKOFF = 1.0
+
+
+def get_safety_margin(lifetime: float) -> float:
+    """ How long before the record expires an operator pauses if it cannot renew the record. """
+    return min(KEEPALIVE_PAUSE_SAFETY_MARGIN, max(1, int(lifetime)) / 5)
 
 Identity = NewType('Identity', str)
 
@@ -194,33 +204,105 @@ async def keepalive(
         resource: references.Resource,
         identity: Identity,
         settings: configuration.OperatorSettings,
+        keepalive_failed: aiotoggles.Toggle,
 ) -> NoReturn:
     """
     An ever-running coroutine to regularly send our own keep-alive status for the peers.
     """
+    error_backoff: float = 0
+    record_pause_at: float | None = None
     where = f"in {namespace!r}" if namespace else "cluster-wide"
+    loop = asyncio.get_running_loop()
     try:
         while True:
+            attempt_started = loop.time()
+
+            # Round the same way as the record does, so that the deadline matches the peers' view.
+            # Keep accepting non-positive values as before, although their records are dead on
+            # arrival. Use a one-second cycle for them to preserve their old request frequency.
+            record_lifetime = int(settings.peering.lifetime)
+            cycle_lifetime = max(1, record_lifetime)
+
+            # The margin is at most 20% of the lifetime, so that the pause deadline (80% or later)
+            # always comes after the renewal time (60% or earlier) even for very short lifetimes.
+            safety_margin = get_safety_margin(cycle_lifetime)
+            # While active, either record might be visible to peers: the server can apply the
+            # new record before we get its response, and its lifetime may be shorter.
+            fresh_pause_at = attempt_started + cycle_lifetime - safety_margin
+            pause_at = (
+                fresh_pause_at
+                if keepalive_failed.is_on() or record_pause_at is None
+                else min(record_pause_at, fresh_pause_at)
+            )
+            if not keepalive_failed.is_on() and pause_at <= attempt_started:
+                logger.warning(f"Keep-alive {where} reached its safety deadline; "
+                               f"pausing the operator before the record expires.")
+                await keepalive_failed.turn_to(True)
+                pause_at = fresh_pause_at
+
             try:
-                await touch(
-                    identity=identity,
-                    settings=settings,
-                    resource=resource,
-                    namespace=namespace,
+                # The request's own retries, Retry-After, and timeouts can outlast this window.
+                async with asyncio.timeout_at(pause_at):
+                    await touch(
+                        identity=identity,
+                        settings=settings,
+                        resource=resource,
+                        namespace=namespace,
+                        lifetime=record_lifetime,
+                    )
+                # A ready response can beat the timeout callback after an event-loop stall.
+                # Do not accept the renewal or resume intake once the window has closed.
+                if loop.time() >= pause_at:
+                    raise TimeoutError("Keep-alive response arrived past its safety deadline.")
+            except KEEPALIVE_TEMPORARY_ERRORS as e:
+                # The server may have applied the write even if the request failed locally.
+                # Keep its deadline (or an earlier one) until a successful renewal replaces it.
+                record_pause_at = pause_at
+                retry_after = e.retry_after if isinstance(e, errors.APIError) else None
+                error_backoff, backoff = errors.get_reconnect_backoff(
+                    base=KEEPALIVE_RETRY_BACKOFF,
+                    previous=error_backoff,
+                    retry_after=retry_after,
+                    enforce_retry_after=settings.networking.enforce_retry_after,
+                    max_retry_after=settings.networking.max_retry_after,
                 )
-            except PEERING_TEMPORARY_ERRORS as e:
-                # Never retry instantly: the request's own retries can be disabled.
-                logger.warning(f"Keeping the peering alive {where} failed; "
-                               f"will retry in 1 second: {e!r}")
-                await asyncio.sleep(1)
+
+                now = loop.time()
+                if not keepalive_failed.is_on() and now >= pause_at:
+                    logger.warning(f"Keep-alive {where} failed at its safety deadline; "
+                                   f"pausing the operator: {e!r}")
+                    await keepalive_failed.turn_to(True)
+
+                elif not keepalive_failed.is_on() and now + backoff >= pause_at:
+                    delay = max(0, pause_at - now)
+                    logger.warning(f"Keep-alive {where} failed; pausing in {delay}s "
+                                   f"and retrying in {backoff}s: {e!r}")
+                    await asyncio.sleep(delay)
+                    await keepalive_failed.turn_to(True)
+                    await asyncio.sleep(max(0, backoff - delay))
+                    continue
+
+                logger.warning(f"Keep-alive {where} failed; retrying in {backoff}s: {e!r}")
+                await asyncio.sleep(backoff)
                 continue
 
-            # How often do we update. Keep limited to avoid k8s api flooding.
-            # Should be slightly less than the lifetime, enough for a patch request to finish.
-            # A little jitter is added to evenly distribute the keep-alives over time.
-            lifetime = settings.peering.lifetime
-            duration = min(lifetime, max(1, lifetime - random.randint(5, 10)))
-            await asyncio.sleep(max(1, duration))
+            error_backoff = 0
+            record_pause_at = fresh_pause_at if record_lifetime > 0 else None
+            if keepalive_failed.is_on():
+                logger.info(f"Keep-alive {where} has recovered; resuming.")
+            await keepalive_failed.turn_to(False)
+
+            # Renew at 50-60% of the lifetime. This leaves enough of the last valid record
+            # to pause event intake and retry in place before other operators can take over.
+            # The percentage jitter distributes keep-alives over time. Measure from the record's
+            # timestamp, not from request completion: a slow successful request must not postpone
+            # the next renewal beyond the record's deadline.
+            renewal_delay = (
+                record_lifetime * random.randint(50, 60) / 100
+                if record_lifetime > 0 else 1
+            )
+            renew_at = attempt_started + renewal_delay
+            await asyncio.sleep(max(0, renew_at - loop.time()))
     finally:
         try:
             await asyncio.shield(touch(

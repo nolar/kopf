@@ -865,9 +865,17 @@ escalate and are then handled according to :ref:`error-throttling`.
 Peering is an exception: temporary networking, HTTP 429, and HTTP 5xx errors
 do not stop the operator. In the peering observer, such errors while cleaning
 dead peers or touching expired peers are logged and retried on the next peering
-event. In the keep-alive, such errors while updating the operator's own record
-are logged and retried after 1 second. Authentication, authorization, and other
-errors still stop the operator.
+event. In the keep-alive, such errors are retried with a growing backoff while
+the last record is safely alive. If a request or its retry delay would reach the
+safety deadline, event intake pauses before the record expires and resumes after
+a successful renewal before the deadline. The keep-alive bounds each attempt by
+its own record's safety deadline and, while intake is active, by the previous
+record's deadline if it is earlier. It also retries HTTP 403 in place, since it can
+happen temporarily, e.g. during cluster upgrades.
+With mandatory peering, the keep-alive pause is also active until the first
+update succeeds.
+Authentication errors, authorization errors outside of the keep-alive,
+and other errors still stop the operator.
 
 This value can be an arbitrary collection or iterable object (even infinite):
 only ``iter()`` is called on every new retrying cycle, no other protocols
