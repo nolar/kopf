@@ -4,7 +4,7 @@ import pytest
 
 from kopf._cogs.clients.auth import APIContext, authenticated
 from kopf._cogs.clients.errors import APIClientError, APIConflictError, APIError, \
-                                      APIForbiddenError, APINotFoundError, \
+                                      APIForbiddenError, APIGoneError, APINotFoundError, \
                                       APIServerError, APITooManyRequestsError, \
                                       APIUnprocessableEntityError, check_response
 
@@ -94,6 +94,7 @@ async def test_no_error_on_success(kmock, status):
     (403, APIForbiddenError),
     (404, APINotFoundError),
     (409, APIConflictError),
+    (410, APIGoneError),
     (422, APIUnprocessableEntityError),
     (429, APITooManyRequestsError),
     (400, APIClientError),

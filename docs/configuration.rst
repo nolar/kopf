@@ -372,6 +372,7 @@ smaller chunks mean less memory usage, but more API requests as a downside;
 bigger chunks mean fewer API requests, but bigger spikes in memory usage.
 Split the chunks so that the list is retrieved and processed in <= 5 minutes
 before going to the regular watching — the default timeout of Kubernetes.
+Otherwise, the continue token expires, and the listing starts over.
 
 ``None`` (the default) means retrieving the entire list without chunking.
 A zero is passed through to Kubernetes as is and, as observed,
