@@ -165,6 +165,7 @@ async def continuous_watch(
     # NB: it must remain None for the server-side initial streaming.
     resource_version: str | None = None
     in_initial_streaming: bool = settings.watching.initial_streaming
+    where = f'in {namespace!r}' if namespace is not None else 'cluster-wide'
 
     # First, list the resources in chunks, and get the list's resource version.
     # Simulate the events with type "None" event - used in detection of causes.
@@ -182,6 +183,11 @@ async def continuous_watch(
 
         except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError):
             return
+
+        # "410 Gone" is for an expired continue token of a chunked listing: restart the listing.
+        except errors.APIGoneError:
+            logger.warning(f"Restarting the listing of {resource} {where}: the token has expired.")
+            return  # out of the regular stream, to the infinite stream.
 
         # Notify the watcher that the initial listing is over, even if there was nothing yielded.
         yield Bookmark.LISTED
@@ -207,7 +213,6 @@ async def continuous_watch(
                 # The resource versions are lost by k8s after a few minutes (5 as per the docs).
                 # The error occurs when there is nothing happening for a few minutes. It is normal.
                 if raw_type == 'ERROR' and cast(bodies.RawError, raw_object)['code'] == 410:
-                    where = f'in {namespace!r}' if namespace is not None else 'cluster-wide'
                     logger.debug(f"Restarting the watch-stream for {resource} {where}.")
                     return  # out of the regular stream, to the infinite stream.
 
