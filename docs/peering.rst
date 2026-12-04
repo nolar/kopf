@@ -167,9 +167,43 @@ Otherwise, Kopf will run the operator in the standalone mode.
 Stealth keep-alive
 ==================
 
-Every few seconds (60 by default), the operator sends a keep-alive update
-to the chosen peering object, showing that it is still functioning. Other operators
-will notice this and decide whether to pause or resume.
+Regularly, the operator sends a keep-alive update to the chosen peering object,
+showing that it is still functioning. Other operators will notice this and decide
+whether to pause or resume.
+
+The update is sent after 50-60% of the configured lifetime (60 seconds by default),
+i.e. every 30-36 seconds by default. This leaves time to recover safely from
+a temporary API or network failure. The renewal time is measured from the
+record's timestamp, not from the completion of the request. If a slow successful
+request finishes after its normal renewal point, the next update starts
+immediately instead of letting the record expire.
+
+On a failed update, the operator retries in place with a growing backoff while
+the last record is safely alive. If a request or its retry delay would reach
+the safety deadline, event intake pauses before the record expires. The retries
+continue while paused, and event intake resumes after a successful renewal.
+Once paused, the configured request retries, Retry-After, and request timeout
+are allowed to finish without the expiry deadline cutting them short.
+
+With mandatory peering, the keep-alive-specific pause starts active until
+the first keep-alive request completes; optional peering is not paused at startup.
+If an established keep-alive task ends and is restarted, the pause activates
+immediately in both modes until the replacement succeeds.
+
+The safety deadline is 10 seconds before expiry (or 20% of the effective
+lifetime before expiry if the lifetime is shorter than 50 seconds). This is
+before a standby operator can consider the record expired and take over.
+Server-suggested retry delays obey ``settings.networking.max_retry_after``,
+as in all other API retries, and are also cut at the safety deadline while
+the operator is not paused.
+
+The other operators compare the record's time with their own clocks.
+Keep the clocks of all nodes synchronized: if a standby operator's clock is ahead
+by more than that safety margin, it can consider the record expired too early.
+
+The pause stops new event intake. It is cooperative: a handler that was already
+running continues until it finishes. Peering does not hard-terminate user code
+and is not an external fencing mechanism for side effects.
 
 The operator also logs keep-alive activity. This can be distracting. To disable it:
 

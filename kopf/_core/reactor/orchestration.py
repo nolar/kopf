@@ -70,6 +70,8 @@ class Ensemble:
     operator_paused: aiotoggles.ToggleSet
     peering_missing: aiotoggles.Toggle
     conflicts_found: dict[EnsembleKey, aiotoggles.Toggle] = dataclasses.field(default_factory=dict)
+    peering_unavailable: dict[EnsembleKey, aiotoggles.Toggle] = dataclasses.field(
+        default_factory=dict)
     indexing_blocks: dict[EnsembleKey, aiotoggles.Toggle] = dataclasses.field(default_factory=dict)
 
     # Multidimensional tasks -- one for every combination of relevant dimensions.
@@ -82,6 +84,7 @@ class Ensemble:
                 frozenset(self.peering_tasks) |
                 frozenset(self.pinging_tasks) |
                 frozenset(self.conflicts_found) |
+                frozenset(self.peering_unavailable) |
                 frozenset(self.indexing_blocks))
 
     def get_tasks(self, keys: Container[EnsembleKey]) -> Collection[aiotasks.Task]:
@@ -89,8 +92,10 @@ class Ensemble:
                 for tasks in [self.watcher_tasks, self.peering_tasks, self.pinging_tasks]
                 for key, task in tasks.items() if key in keys}
 
-    def get_conflict_flags(self, keys: Container[EnsembleKey]) -> Collection[aiotoggles.Toggle]:
-        return {toggle for key, toggle in self.conflicts_found.items() if key in keys}
+    def get_pausing_flags(self, keys: Container[EnsembleKey]) -> Collection[aiotoggles.Toggle]:
+        return {toggle
+                for toggles in [self.conflicts_found, self.peering_unavailable]
+                for key, toggle in toggles.items() if key in keys}
 
     def get_indexing_flags(self, keys: Container[EnsembleKey]) -> Collection[aiotoggles.Toggle]:
         return {toggle for key, toggle in self.indexing_blocks.items() if key in keys}
@@ -101,7 +106,7 @@ class Ensemble:
             for key in set(d):
                 if key in keys:
                     del d[key]
-        for d in [self.conflicts_found, self.indexing_blocks]:
+        for d in [self.conflicts_found, self.peering_unavailable, self.indexing_blocks]:
             for key in set(d):
                 if key in keys:
                     del d[key]
@@ -209,6 +214,12 @@ async def recycle_terminated_tasks(
                 where = f'in {key.namespace!r}' if key.namespace is not None else 'cluster-wide'
                 logger.debug(f"Peering {what} for {key.resource} {where} ended; "
                              f"reconciling after backoff.")
+                if task_map is ensemble.pinging_tasks:
+                    keepalive_failed = ensemble.peering_unavailable.get(key)
+                    if keepalive_failed is not None:
+                        # The task has already removed its record. Pause immediately, before the
+                        # orchestrator's respawn backoff, so no standby can overlap with us.
+                        await keepalive_failed.turn_to(True)
                 task_map.pop(key, None)
 
 
@@ -259,10 +270,10 @@ async def terminate_redundancies(
                       if key.namespace not in remaining_namespaces
                       or key.resource not in remaining_resources}
     redundant_tasks = ensemble.get_tasks(redundant_keys)
-    redundant_conflict_flags = ensemble.get_conflict_flags(redundant_keys)
+    redundant_pausing_flags = ensemble.get_pausing_flags(redundant_keys)
     redundant_indexing_flags = ensemble.get_indexing_flags(redundant_keys)
     await aiotasks.stop(redundant_tasks, title="streaming", logger=logger, interval=10, quiet=True)
-    await ensemble.operator_paused.drop_toggles(redundant_conflict_flags)
+    await ensemble.operator_paused.drop_toggles(redundant_pausing_flags)
     await ensemble.operator_indexed.drop_toggles(redundant_indexing_flags)
     ensemble.del_keys(redundant_keys)
 
@@ -289,11 +300,25 @@ async def spawn_missing_peerings(
             # The toggle is shared by the pair and survives the restarts of either of them:
             # a respawned observer must not unpause an operator that was paused in favour of
             # another operator. The toggle is turned only by the observer's events.
+            # The keep-alive's own toggle pauses the operator while its record cannot be renewed.
             conflicts_found = ensemble.conflicts_found.get(dkey)
             if conflicts_found is None:
                 is_preactivated = settings.peering.mandatory
                 conflicts_found = await ensemble.operator_paused.make_toggle(is_preactivated, name=what)
                 ensemble.conflicts_found[dkey] = conflicts_found
+            # Like the conflicts, mandatory peering is paused until our record is published, while
+            # optional peering works as before. The toggle is not turned on when a keep-alive stops:
+            # it is in the operator-wide set, and a removed namespace must not pause the others.
+            # A recycled keep-alive is paused for every mode by recycle_terminated_tasks(), after
+            # its previous task has removed the record. The mandatory branch below is a safeguard
+            # for callers that directly reconcile a missing task without recycling it first.
+            keepalive_failed = ensemble.peering_unavailable.get(dkey)
+            if keepalive_failed is None:
+                keepalive_failed = await ensemble.operator_paused.make_toggle(
+                    settings.peering.mandatory, name=f"{what} keep-alive failed")
+                ensemble.peering_unavailable[dkey] = keepalive_failed
+            elif keepalive_missing and settings.peering.mandatory:
+                await keepalive_failed.turn_to(True)
             if keepalive_missing:
                 ensemble.pinging_tasks[dkey] = aiotasks.create_guarded_task(
                     name=f"peering keep-alive for {what}", logger=logger, cancellable=True,
@@ -301,7 +326,8 @@ async def spawn_missing_peerings(
                         namespace=namespace,
                         resource=resource,
                         settings=settings,
-                        identity=identity))
+                        identity=identity,
+                        keepalive_failed=keepalive_failed))
             if observer_missing:
                 ensemble.peering_tasks[dkey] = aiotasks.create_guarded_task(
                     name=f"peering observer for {what}", logger=logger, cancellable=True,
