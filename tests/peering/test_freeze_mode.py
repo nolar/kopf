@@ -575,7 +575,8 @@ async def test_temporary_errors_in_cleaning_dead_peers_are_tolerated(
     )
 
     assert k8s_mocked.patch.called
-    assert_logs(["Cleaning the dead peers .* failed; will retry later"])
+    where = "in 'ns'" if peering_namespace else "cluster-wide"
+    assert_logs([f"Cleaning the dead peers {where} failed; will retry later"])
 
 
 @freezegun.freeze_time('2020-12-31T23:59:59.123456')
@@ -654,7 +655,8 @@ async def test_temporary_errors_in_touching_on_expiration_are_tolerated(
 
     assert looptime == 9.876544
     assert k8s_mocked.patch.called
-    assert_logs(["Touching the expired peers .* failed; will retry later"])
+    where = "in 'ns'" if peering_namespace else "cluster-wide"
+    assert_logs([f"Touching the expired peers {where} failed; will retry later"])
 
 
 @freezegun.freeze_time('2020-12-31T23:59:59.123456')
