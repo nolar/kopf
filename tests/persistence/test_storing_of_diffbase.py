@@ -1,4 +1,5 @@
 import json
+import logging
 
 import pytest
 
@@ -109,6 +110,21 @@ def test_fetching_from_annotations_storage(cls, prefix, suffix):
     assert content == ESSENCE_DATA_1
 
 
+@pytest.mark.parametrize('garbage', ['', 'not-json', '{"truncated":', '[1,2]', '"str"', '123', 'true'])
+@pytest.mark.parametrize('cls', ANNOTATIONS_POPULATING_STORAGES)
+def test_fetching_garbage_from_annotations_storage_is_a_warning_and_absence(cls, garbage, caplog):
+    storage = cls(prefix='my-operator.example.com', key='diff-base')
+    body = Body({'metadata': {'annotations': {
+        'my-operator.example.com/diff-base': garbage,
+    }}})
+    with caplog.at_level(logging.WARNING):
+        content = storage.fetch(body=body)
+
+    assert content is None
+    assert any(r.levelno == logging.WARNING and 'my-operator.example.com/diff-base' in r.getMessage()
+               for r in caplog.records)
+
+
 @pytest.mark.parametrize('cls', ANNOTATIONS_POPULATING_STORAGES)
 def test_storing_to_annotations_storage_populates_keys(cls):
     storage = cls(prefix='my-operator.example.com', key='diff-base')
@@ -156,6 +172,19 @@ def test_fetching_from_status_storage(cls, prefix, suffix):
     content = storage.fetch(body=body)
 
     assert content == ESSENCE_DATA_1
+
+
+@pytest.mark.parametrize('garbage', ['', 'not-json', '{"truncated":', '[1,2]', '"str"', '123', 'true'])
+@pytest.mark.parametrize('cls', STATUS_POPULATING_STORAGES)
+def test_fetching_garbage_from_status_storage_is_a_warning_and_absence(cls, garbage, caplog):
+    storage = cls(field='status.my-operator.diff-base')
+    body = Body({'status': {'my-operator': {'diff-base': garbage}}})
+    with caplog.at_level(logging.WARNING):
+        content = storage.fetch(body=body)
+
+    assert content is None
+    assert any(r.levelno == logging.WARNING and 'my-operator.diff-base' in r.getMessage()
+               for r in caplog.records)
 
 
 @pytest.mark.parametrize('cls', STATUS_POPULATING_STORAGES)

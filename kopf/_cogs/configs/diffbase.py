@@ -148,7 +148,7 @@ class AnnotationsDiffBaseStorage(conventions.StorageKeyFormingConvention, DiffBa
     ) -> bodies.BodyEssence | None:
         for full_key in self.make_keys(self.key, body=body):
             encoded = body.metadata.annotations.get(full_key, None)
-            decoded = json.loads(encoded) if encoded is not None else None
+            decoded = conventions.decode_record(encoded, full_key)
             if decoded is not None:
                 return cast(bodies.BodyEssence, decoded)
         return None
@@ -210,8 +210,8 @@ class StatusDiffBaseStorage(DiffBaseStorage):
             body: bodies.Body,
     ) -> bodies.BodyEssence | None:
         encoded: str | None = dicts.resolve(body, self.field, None)
-        essence: bodies.BodyEssence | None = json.loads(encoded) if encoded is not None else None
-        return essence
+        essence = conventions.decode_record(encoded, '.'.join(self.field))
+        return cast(bodies.BodyEssence | None, essence)
 
     def store(
             self,

@@ -1,4 +1,5 @@
 import json
+import re
 
 import pytest
 
@@ -69,10 +70,10 @@ V2_KEYS = [
 @pytest.mark.parametrize('cls', STORAGE_KEY_FORMING_CLASSES)
 def test_keys_for_all_versions(cls):
     storage = cls(v1=True, prefix='kopf.zalando.org')
-    v1_key = storage.make_v1_key('.' * 64)
-    v2_key = storage.make_v2_key('.' * 64)
+    v1_key = storage.make_v1_key('x' * 64)
+    v2_key = storage.make_v2_key('x' * 64)
     assert v1_key != v2_key  # prerequisite
-    keys = storage.make_keys('.' * 64)
+    keys = storage.make_keys('x' * 64)
     assert len(list(keys)) == 2
     assert v1_key in keys
     assert v2_key in keys
@@ -88,6 +89,97 @@ def test_keys_deduplication(cls):
     assert len(list(keys)) == 1
     assert v1_key in keys
     assert v2_key in keys
+
+
+# Keys that are valid for K8s as they are: they must stay byte-identical for the stored states.
+# (Length cutting is covered by the V1/V2 keys above.)
+UNCHANGED_KEYS = [
+    ['create_fn', 'kopf.zalando.org/create_fn'],
+    ['fn.sub1', 'kopf.zalando.org/fn.sub1'],
+    ['fn/sub1', 'kopf.zalando.org/fn.sub1'],
+    ['update/sub-1', 'kopf.zalando.org/update.sub-1'],
+    ['field.spec.items', 'kopf.zalando.org/field.spec.items'],
+    ['a1', 'kopf.zalando.org/a1'],
+    ['x' * 29, 'kopf.zalando.org/' + 'x' * 29],
+]
+
+# Keys that are not valid for K8s, so they could never have been stored.
+INVALID_KEYS = [
+    '_create_fn', 'create_', '_', '-fn', 'fn-', '.fn', 'fn.', '...', '<lambda>', '<lambda>/sub',
+    'lambda:/app/op.py:12', 'with space', 'cr\u00e9ation', 'fn:' + 'y' * 80, '_' + 'z' * 80,
+]
+
+NAME_REGEX = re.compile(r'[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?')
+
+
+@pytest.mark.parametrize('provided_key, expected_key', UNCHANGED_KEYS)
+@pytest.mark.parametrize('version', ['v1', 'v2'])
+@pytest.mark.parametrize('cls', STORAGE_KEY_FORMING_CLASSES)
+def test_valid_keys_are_not_changed(cls, version, provided_key, expected_key):
+    storage = cls(v1=True, prefix='kopf.zalando.org')
+    make_key = storage.make_v1_key if version == 'v1' else storage.make_v2_key
+    returned_key = make_key(provided_key)
+    assert returned_key == expected_key
+
+
+@pytest.mark.parametrize('provided_key', INVALID_KEYS)
+@pytest.mark.parametrize('version', ['v1', 'v2'])
+@pytest.mark.parametrize('cls', STORAGE_KEY_FORMING_CLASSES)
+def test_invalid_keys_become_valid_names(cls, version, provided_key):
+    storage = cls(v1=True, prefix='kopf.zalando.org')
+    make_key = storage.make_v1_key if version == 'v1' else storage.make_v2_key
+    returned_key = make_key(provided_key)
+    prefix, name = returned_key.split('/', 1)
+    assert prefix == 'kopf.zalando.org'
+    assert NAME_REGEX.fullmatch(name)
+    assert len(name) <= 63
+    if version == 'v1':
+        assert len(returned_key) <= 63
+
+
+@pytest.mark.parametrize('cls', STORAGE_KEY_FORMING_CLASSES)
+def test_invalid_keys_remain_distinct_from_their_sanitized_look_alikes(cls):
+    storage = cls(v1=True, prefix='kopf.zalando.org')
+    keys = [storage.make_v2_key(key) for key in ['<lambda>', '_lambda_', 'a b', 'a_b', '_a', 'a']]
+    assert len(set(keys)) == len(keys)
+
+
+def _is_valid_name(name: str) -> bool:
+    return len(name) <= 63 and bool(NAME_REGEX.fullmatch(name))
+
+
+def _old_v1_key(storage, key: str, max_length: int = 63) -> str:
+    safe_key = storage.make_safe_key(key)
+    prefix = f'{storage.prefix}/'
+    suffix = '' if len(safe_key) <= max_length - len(prefix) else storage.make_suffix(safe_key)
+    return f'{prefix}{safe_key[:max_length - len(prefix) - len(suffix)]}{suffix}'
+
+
+def _old_v2_key(storage, key: str, max_length: int = 63) -> str:
+    suffix = storage.make_suffix(key) if len(key) > max_length else ''
+    safe_key = storage.make_safe_key(key)
+    return f'{storage.prefix}/{safe_key[:max(0, max_length - len(suffix))]}{suffix}'
+
+
+@pytest.mark.parametrize('prefix_length', range(40, 75))
+@pytest.mark.parametrize('v1', [True, False])
+@pytest.mark.parametrize('provided_key', [
+    'create_fn', 'fn/sub/x', 'fn/<lambda>', 'some_handler_name_long',
+    'last-handled-configuration', '_create_fn', 'fn:' + 'z' * 72,
+])
+@pytest.mark.parametrize('cls', STORAGE_KEY_FORMING_CLASSES)
+def test_keys_stay_identical_when_old_ones_were_valid(cls, v1, provided_key, prefix_length):
+    storage = cls(v1=v1, prefix='p' * prefix_length)
+    old_keys = [_old_v2_key(storage, provided_key)]
+    old_keys += [_old_v1_key(storage, provided_key)] if v1 else []
+    new_keys = [storage.make_v2_key(provided_key)]
+    new_keys += [storage.make_v1_key(provided_key)] if v1 else []
+
+    for old_key, new_key in zip(old_keys, new_keys):
+        assert _is_valid_name(new_key.split('/', 1)[1])
+        if _is_valid_name(old_key.split('/', 1)[1]):
+            assert new_key == old_key
+    assert all(_is_valid_name(key.split('/', 1)[1]) for key in storage.make_keys(provided_key))
 
 
 @pytest.mark.parametrize('kind, owners, expected', [
