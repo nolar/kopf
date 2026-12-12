@@ -32,11 +32,16 @@ replaced; in some cases, they will be cut and hash-suffixed.
 """
 import base64
 import hashlib
+import re
 import warnings
 from collections.abc import Collection, Iterable
 from typing import Any
 
 from kopf._cogs.structs import bodies, patches
+
+# A K8s annotation name: alphanumerics at both ends, and only [-_.] between them.
+_VALID_NAME = re.compile(r'[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?')
+_INVALID_CHARS = re.compile(r'[^-_.A-Za-z0-9]')
 
 
 class CollisionEvadingConvention:
@@ -170,16 +175,27 @@ class StorageKeyFormingConvention(CollisionEvadingConvention):
         else:
             suffix = self.make_suffix(safe_key)
 
-        full_key = f'{prefix}{safe_key[:max_length - len(prefix) - len(suffix)]}{suffix}'
-        return full_key
+        name = f'{safe_key[:max_length - len(prefix) - len(suffix)]}{suffix}'
+        if len(name) > max_length or not _VALID_NAME.fullmatch(name):
+            name = self.make_valid_name(key, safe_key, max_length - len(prefix))
+        return f'{prefix}{name}'
 
     def make_v2_key(self, key: str, max_length: int = 63) -> str:
         prefix = f'{self.prefix}/' if self.prefix else ''
         suffix = self.make_suffix(key) if len(key) > max_length else ''
         key_limit = max(0, max_length - len(suffix))
         safe_key =  self.make_safe_key(key)
-        final_key = f'{prefix}{safe_key[:key_limit]}{suffix}'
-        return final_key
+        name = f'{safe_key[:key_limit]}{suffix}'
+        if len(name) > max_length or not _VALID_NAME.fullmatch(name):
+            name = self.make_valid_name(key, safe_key, max_length)
+        return f'{prefix}{name}'
+
+    def make_valid_name(self, key: str, safe_key: str, max_length: int) -> str:
+        # only names K8s rejects, so no stored key changes
+        # hash of the original key keeps sanitized look-alikes apart
+        suffix = self.make_suffix(key)
+        base = _INVALID_CHARS.sub('_', safe_key)[:max(0, max_length - len(suffix))]
+        return f'{base}{suffix}'.lstrip('-_.')
 
     def make_suffix(self, key: str) -> str:
         digest = hashlib.blake2b(key.encode('utf-8'), digest_size=4).digest()
