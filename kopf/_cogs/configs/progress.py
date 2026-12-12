@@ -41,14 +41,11 @@ All timestamps are strings in ISO8601 format in UTC (no explicit ``Z`` suffix).
 import abc
 import copy
 import json
-import logging
 from collections.abc import Collection
 from typing import Any, TypedDict, cast
 
 from kopf._cogs.configs import conventions
 from kopf._cogs.structs import bodies, dicts, ids, patches
-
-logger = logging.getLogger(__name__)
 
 
 class ProgressRecord(TypedDict, total=False):
@@ -185,7 +182,7 @@ class AnnotationsProgressStorage(conventions.StorageKeyFormingConvention,
         for full_key in self.make_keys(key, body=body):
             key_field = ['metadata', 'annotations', full_key]
             encoded = dicts.resolve(body, key_field, None)
-            decoded = conventions.decode_record(encoded, full_key)
+            decoded = json.loads(encoded) if encoded is not None else None
             if decoded is not None:
                 return cast(ProgressRecord, decoded)
         return None
@@ -321,12 +318,7 @@ class StatusProgressStorage(ProgressStorage):
     ) -> ProgressRecord | None:
         container: dict[ids.HandlerId, ProgressRecord]
         container = dicts.resolve(body, self.field, {})
-        if not isinstance(container, dict):
-            logger.warning(f"Ignoring {'.'.join(self.field)!r}: "
-                           f"expected an object, got {type(container).__name__}.")
-            return None
-        record = conventions.checked_record(container.get(key, None), key)
-        return cast(ProgressRecord | None, record)
+        return container.get(key, None)
 
     def store(
             self,

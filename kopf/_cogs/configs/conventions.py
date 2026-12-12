@@ -32,8 +32,6 @@ replaced; in some cases, they will be cut and hash-suffixed.
 """
 import base64
 import hashlib
-import json
-import logging
 import re
 import warnings
 from collections.abc import Collection, Iterable
@@ -41,31 +39,9 @@ from typing import Any
 
 from kopf._cogs.structs import bodies, patches
 
-logger = logging.getLogger(__name__)
-
 # A K8s annotation name: alphanumerics at both ends, and only [-_.] between them.
 _VALID_NAME = re.compile(r'[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?')
 _INVALID_CHARS = re.compile(r'[^-_.A-Za-z0-9]')
-
-
-def checked_record(decoded: Any, key: str) -> dict[str, Any] | None:
-    """ Treat a stored record that is not an object (a dict) as absent, with a warning. """
-    if decoded is not None and not isinstance(decoded, dict):
-        logger.warning(f"Ignoring {key!r}: expected an object, got {type(decoded).__name__}.")
-        return None
-    return decoded
-
-
-def decode_record(encoded: Any, key: str) -> dict[str, Any] | None:
-    """ Decode a stored JSON object; treat undecodable or non-object values as absent. """
-    if encoded is None:
-        return None
-    try:
-        decoded = json.loads(encoded)
-    except (TypeError, ValueError) as e:
-        logger.warning(f"Ignoring {key!r}: cannot decode as JSON: {e}")
-        return None
-    return checked_record(decoded, key)
 
 
 class CollisionEvadingConvention:

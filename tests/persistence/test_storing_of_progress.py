@@ -1,5 +1,4 @@
 import json
-import logging
 
 import pytest
 
@@ -151,21 +150,6 @@ def test_fetching_from_annotations_storage(cls):
     assert content == CONTENT_DATA_1
 
 
-@pytest.mark.parametrize('garbage', ['', 'not-json', '{"truncated":', '[1,2]', '"str"', '123', 'true'])
-@pytest.mark.parametrize('cls', ANNOTATIONS_POPULATING_STORAGES)
-def test_fetching_garbage_from_annotations_storage_is_a_warning_and_absence(cls, garbage, caplog):
-    storage = cls(prefix='my-operator.example.com', verbose=True)
-    body = Body({'metadata': {'annotations': {
-        'my-operator.example.com/id1': garbage,
-    }}})
-    with caplog.at_level(logging.WARNING):
-        content = storage.fetch(body=body, key=HandlerId('id1'))
-
-    assert content is None
-    assert any(r.levelno == logging.WARNING and 'my-operator.example.com/id1' in r.getMessage()
-               for r in caplog.records)
-
-
 @pytest.mark.parametrize('cls', ANNOTATIONS_POPULATING_STORAGES)
 def test_storing_to_annotations_storage_populates_keys(cls):
     storage = cls(prefix='my-operator.example.com', verbose=True)
@@ -307,31 +291,6 @@ def test_fetching_from_status_storage(cls):
     content = storage.fetch(body=body, key=HandlerId('id1'))
 
     assert content == CONTENT_DATA_1
-
-
-@pytest.mark.parametrize('garbage', ['corrupted', None, ['a', 'list'], 123])
-@pytest.mark.parametrize('cls', STATUS_READING_STORAGES)
-def test_fetching_from_garbage_status_container_is_a_warning_and_absence(cls, garbage, caplog):
-    storage = cls(field='status.my-operator')
-    body = Body({'status': {'my-operator': garbage}})
-    with caplog.at_level(logging.WARNING):
-        content = storage.fetch(body=body, key=HandlerId('id1'))
-
-    assert content is None
-    assert any(r.levelno == logging.WARNING and 'my-operator' in r.getMessage()
-               for r in caplog.records)
-
-
-@pytest.mark.parametrize('garbage', ['not-a-dict', 123, ['a', 'list'], True])
-@pytest.mark.parametrize('cls', STATUS_READING_STORAGES)
-def test_fetching_garbage_from_status_storage_is_a_warning_and_absence(cls, garbage, caplog):
-    storage = cls(field='status.my-operator')
-    body = Body({'status': {'my-operator': {'id1': garbage}}})
-    with caplog.at_level(logging.WARNING):
-        content = storage.fetch(body=body, key=HandlerId('id1'))
-
-    assert content is None
-    assert any(r.levelno == logging.WARNING and 'id1' in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize('cls', STATUS_POPULATING_STORAGES)
