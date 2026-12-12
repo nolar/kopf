@@ -119,9 +119,10 @@ The overall runtime of the handler can be limited:
 If the handler has not succeeded within this time, it is considered
 to have fatally failed.
 
-If the handler is an async coroutine and it is still running at the moment,
-an :class:`asyncio.TimeoutError` is raised;
-there is no equivalent way of terminating the synchronous functions by force.
+The timeout is checked before each attempt and after a failed one.
+A handler that is already running is not interrupted, sync or async.
+To limit a single run of an async handler, wrap its code
+in :func:`asyncio.timeout` yourself.
 
 By default, there is no timeout, so the retries continue forever.
 
@@ -141,6 +142,9 @@ The number of retries can be limited too:
         raise Exception()
 
 Once the number of retries is reached, the handler fails permanently.
+
+For a handler with sub-handlers, every run that ends with sub-handlers
+still unfinished also counts as a retry.
 
 By default, there is no limit, so the retries continue forever.
 
