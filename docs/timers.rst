@@ -6,6 +6,12 @@ Timers are schedules of regular handler execution as long as the object exists,
 no matter if there were any changes or not --- unlike the regular handlers,
 which are event-driven and are triggered only when something changes.
 
+.. warning::
+    Kopf adds a finalizer to each object matched by ``@kopf.timer``, even if
+    the only delete handler is ``@kopf.on.delete(..., optional=True)``.
+    That handler needs no finalizer on its own. The finalizer gives Kopf
+    time to stop the timer before Kubernetes finishes deleting the object.
+
 
 Intervals
 =========

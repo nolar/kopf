@@ -182,13 +182,16 @@ For example, to react to changes in the status of ``kind: Job``:
         pass
 
 .. note::
-    Kopf's finalizers will be added to the object when delete handlers are
-    specified. Finalizers block Kubernetes from fully deleting objects; they
-    will only be deleted when all finalizers are removed, i.e. only if the
-    Kopf operator is running to remove them (see :ref:`finalizers-blocking-deletion`
-    for a workaround). If a delete handler is added but finalizers are not
-    required to block the actual deletion, i.e. the handler is optional,
-    the ``optional=True`` argument can be passed to the delete cause decorator.
+    By default, Kopf adds a finalizer to objects matched by ``@kopf.on.delete``.
+    Kubernetes waits for all finalizers to be removed before it finishes
+    deleting an object. The operator must be running to remove Kopf's
+    finalizer (see :ref:`finalizers-blocking-deletion` for a workaround).
+
+    Setting ``optional=True`` on ``@kopf.on.delete`` waives the finalizer
+    requirement for that handler only. An optional delete handler needs
+    no finalizer on its own. If a :doc:`timer <timers>` or :doc:`daemon <daemons>`
+    also matches the object, Kopf still adds a finalizer so it can stop
+    the timer or daemon before deletion.
 
 
 Resuming handlers
