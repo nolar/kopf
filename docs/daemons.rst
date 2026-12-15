@@ -298,11 +298,13 @@ operator restarts.
 Deletion prevention
 ===================
 
-Normally, a finalizer is put on the resource if there are daemons running
-for it --- to prevent its actual deletion until all the daemons are terminated.
+Kopf adds a finalizer to each object matched by ``@kopf.daemon`` so it can
+stop the daemon before Kubernetes finishes deleting the object.
+This applies even if the only delete handler is declared with
+``@kopf.on.delete(..., optional=True)``. On its own, that handler needs
+no finalizer.
 
-Only after the daemons are terminated, the finalizer is removed to release
-the object for actual deletion.
+Normally, Kopf removes the finalizer once all the daemons have stopped.
 
 However, it is possible to have daemons that disobey the exiting signals
 and continue running after the timeouts. In that case, the finalizer is
