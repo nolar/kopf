@@ -28,6 +28,8 @@ def handlers(resource, registry):
     ('id%', None, 'id25.sfx'),
     ('id/sub', None, 'id.sub.sfx'),
     ('id', 'fld1.fld2', 'id.fld1.fld2.sfx'),
+    ('myId', None, 'myid.sfx'),
+    ('MY_ID', None, 'my-id.sfx'),
 ])
 @pytest.mark.parametrize('decorator', [kopf.on.validate, kopf.on.mutate])
 def test_name_is_normalised(registry, resource, decorator, id, field, exp_name):
@@ -73,15 +75,19 @@ def test_url_is_suffixed(registry, resource, decorator, id, field, exp_url):
     assert webhooks[0]['clientConfig']['url'] == exp_url
 
 
+# Kubernetes requires every segment of the service path to be a lowercase RFC 1123 subdomain.
 @pytest.mark.parametrize('id, field, exp_path', [
     ('id', None, 'p1/p2/id'),
     ('id.', None, 'p1/p2/id.'),
     ('id-', None, 'p1/p2/id-'),
-    ('id_', None, 'p1/p2/id_'),
-    ('id!', None, 'p1/p2/id%21'),
-    ('id%', None, 'p1/p2/id%25'),
+    ('id_', None, 'p1/p2/id-'),
+    ('id!', None, 'p1/p2/id21'),
+    ('id%', None, 'p1/p2/id25'),
     ('id/sub', None, 'p1/p2/id/sub'),
     ('id', 'fld1.fld2', 'p1/p2/id/fld1.fld2'),
+    ('my_id', None, 'p1/p2/my-id'),
+    ('myId', None, 'p1/p2/myid'),
+    ('my_id', 'fld_1', 'p1/p2/my-id/fld-1'),
 ])
 @pytest.mark.parametrize('decorator', [kopf.on.validate, kopf.on.mutate])
 def test_path_is_suffixed(registry, resource, decorator, id, field, exp_path):
@@ -95,6 +101,33 @@ def test_path_is_suffixed(registry, resource, decorator, id, field, exp_path):
         resources=[resource],
         name_suffix='sfx',
         client_config={'service': {'path': 'p1/p2'}})
+
+    assert len(webhooks) == 1
+    assert webhooks[0]['clientConfig']['service']['path'] == exp_path
+
+
+@pytest.mark.parametrize('path, exp_path', [
+    (None, '/my-id'),
+    ('', '/my-id'),
+    ('/', '/my-id'),
+    ('/p1', '/p1/my-id'),
+    ('/p1/', '/p1/my-id'),
+])
+@pytest.mark.parametrize('decorator', [kopf.on.validate, kopf.on.mutate])
+def test_path_is_joined_without_empty_segments(registry, resource, decorator, path, exp_path):
+
+    @decorator(*resource, id='my_id', registry=registry)
+    def fn(**_):
+        pass
+
+    service: kopf.WebhookClientConfigService = {'name': 'svc', 'namespace': 'ns'}
+    if path is not None:
+        service['path'] = path
+    webhooks = build_webhooks(
+        registry._webhooks.get_all_handlers(),
+        resources=[resource],
+        name_suffix='sfx',
+        client_config={'service': service})
 
     assert len(webhooks) == 1
     assert webhooks[0]['clientConfig']['service']['path'] == exp_path

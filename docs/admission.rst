@@ -674,6 +674,11 @@ in the ``url`` and ``service.path`` fields with the handler/webhook ids,
 so that a URL ``https://myhost/path`` becomes ``https://myhost/path/handler1``,
 ``https://myhost/path/handler2``, and so on.
 
+Kubernetes accepts only lowercase RFC 1123 subdomains as the segments
+of ``service.path``, so the ids are normalized there the same way
+as the webhook names: e.g., a handler ``my_handler`` is served
+at ``/path/my-handler``. The framework maps such paths back to the handlers.
+
 Remember: Kubernetes prohibits using query parameters and fragments in the URLs.
 
 In most cases, only one yielded config is enough if the server serves
