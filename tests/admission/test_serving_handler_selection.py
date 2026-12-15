@@ -154,6 +154,66 @@ async def test_handlers_with_reason_and_webhook_requested(
     assert mock4.call_count == (1 if reason == WebhookType.MUTATING else 0)
 
 
+@pytest.mark.parametrize('webhook, exp_calls', [
+    ('validate_one', (1, 0, 0)),  # as in the URLs, quoted but otherwise intact
+    ('validate-one', (1, 0, 0)),  # as in the service paths, normalized
+    ('validate-two/sub-1', (0, 1, 0)),
+    ('validatethree', (0, 0, 1)),
+    ('validate-unknown', (0, 0, 0)),
+])
+async def test_handlers_with_normalized_webhook_requested(
+        settings, registry, resource, memories, insights, indices, adm_request,
+        webhook, exp_calls):
+
+    mock1 = Mock()
+    mock2 = Mock()
+    mock3 = Mock()
+
+    @kopf.on.validate(*resource, id='validate_one')
+    def fn1(**kwargs):
+        mock1(**kwargs)
+
+    @kopf.on.validate(*resource, id='validate_two/sub_1')
+    def fn2(**kwargs):
+        mock2(**kwargs)
+
+    @kopf.on.validate(*resource, id='validateThree')
+    def fn3(**kwargs):
+        mock3(**kwargs)
+
+    response = await serve_admission_request(
+        adm_request, webhook=HandlerId(webhook),
+        settings=settings, registry=registry, insights=insights,
+        memories=memories, memobase=object(), indices=indices,
+    )
+    assert response['response']['allowed'] is True
+    assert (mock1.call_count, mock2.call_count, mock3.call_count) == exp_calls
+
+
+async def test_exact_webhook_id_wins_over_normalized_one(
+        settings, registry, resource, memories, insights, indices, adm_request):
+
+    mock1 = Mock()
+    mock2 = Mock()
+
+    @kopf.on.validate(*resource, id='fn_x')
+    def fn1(**kwargs):
+        mock1(**kwargs)
+
+    @kopf.on.validate(*resource, id='fn-x')
+    def fn2(**kwargs):
+        mock2(**kwargs)
+
+    response = await serve_admission_request(
+        adm_request, webhook=HandlerId('fn-x'),
+        settings=settings, registry=registry, insights=insights,
+        memories=memories, memobase=object(), indices=indices,
+    )
+    assert response['response']['allowed'] is True
+    assert mock1.call_count == 0
+    assert mock2.call_count == 1
+
+
 @pytest.mark.parametrize('operation', ['CREATE', 'UPDATE', 'CONNECT', '*WHATEVER*'])
 async def test_mutating_handlers_are_selected_for_nondeletion(
         settings, registry, resource, memories, insights, indices, adm_request, operation):

@@ -137,6 +137,8 @@ async def serve_admission_request(
     diff = diffs.diff(old, new)
     patch = patches.Patch(body=body)
     warnings: list[str] = []
+    if webhook is not None:
+        webhook = _resolve_webhook_id(webhook, registry=registry)
     cause = causes.WebhookCause(
         resource=resource,
         indices=indices,
@@ -178,6 +180,27 @@ async def serve_admission_request(
         jsonpatch=patch.as_json_patch(),
     )
     return response
+
+
+def _resolve_webhook_id(
+        webhook: ids.HandlerId,
+        *,
+        registry: registries.OperatorRegistry,
+) -> ids.HandlerId:
+    """
+    Map the webhook id from the request path back to the handler id.
+
+    The service paths contain the normalized handler ids (see :func:`_normalize_path`),
+    so ``/my-handler`` must reach the handler ``my_handler``. The exact ids win.
+    The unknown ids are returned as is, so that no handlers are matched for them.
+    """
+    handlers_ = registry._webhooks.get_all_handlers()
+    if any(handler.id == webhook for handler in handlers_):
+        return webhook
+    for handler in handlers_:
+        if _normalize_path(handler.id) == webhook:
+            return handler.id
+    return webhook
 
 
 def find_resource(
@@ -463,7 +486,7 @@ def _build_labels_selector(labels: filters.MetaFilter | None) -> dict[str, Any] 
     return {'matchExpressions': exprs} if exprs else None
 
 
-BAD_WEBHOOK_NAME = re.compile(r'[^\w\d\.-]')
+BAD_WEBHOOK_NAME = re.compile(r'[^a-z0-9\.-]')
 
 
 def _normalize_name(id: ids.HandlerId, suffix: str) -> str:
@@ -477,9 +500,26 @@ def _normalize_name(id: ids.HandlerId, suffix: str) -> str:
     The actual name is not that important, it is for informational purposes
     only. In the managed configurations, it will be rewritten every time.
     """
-    name = f'{id}'.replace('/', '.').replace('_', '-')  # common cases, for beauty
+    name = f'{id}'.lower().replace('/', '.').replace('_', '-')  # common cases, for beauty
     name = BAD_WEBHOOK_NAME.sub(lambda s: s.group(0).encode('utf-8').hex(), name)  # uncommon cases
     return f'{name}.{suffix}' if suffix else name
+
+
+def _normalize_path(id: ids.HandlerId) -> str:
+    """
+    Normalize the handler id for the service path of the webhook client config.
+
+    Kubernetes requires every segment of ``service.path`` to be
+    *a lowercase RFC 1123 subdomain*, the same as for the webhook names,
+    so ``/my_handler`` or ``/myHandler`` are rejected. Unlike URLs, the path
+    cannot carry arbitrary (quoted) characters. The segments are normalized
+    the same way as the webhook names, and the ``/`` separators are kept.
+    Segments that are valid already remain as they are.
+
+    The webhook servers report the received path back as the webhook id,
+    which is then resolved to the handler id in :func:`serve_admission_request`.
+    """
+    return '/'.join(_normalize_name(ids.HandlerId(part), suffix='') for part in f'{id}'.split('/'))
 
 
 def _inject_handler_id(config: reviews.WebhookClientConfig, id: ids.HandlerId) -> reviews.WebhookClientConfig:
@@ -492,7 +532,7 @@ def _inject_handler_id(config: reviews.WebhookClientConfig, id: ids.HandlerId) -
 
     service = config.get('service')
     if service is not None:
-        path = service.get('path', '')
-        service['path'] = f"{path}/{url_id}"
+        path = service.get('path') or ''
+        service['path'] = f"{path.rstrip('/')}/{_normalize_path(id)}"
 
     return config
