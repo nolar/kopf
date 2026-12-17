@@ -88,14 +88,26 @@ __ http://magic.io/blog/uvloop-blazing-fast-python-networking/
 
 .. code-block:: python
 
+    import asyncio
     import kopf
     import uvloop
 
     def main() -> None:
-        loop = uvloop.EventLoopPolicy().get_event_loop()
-        loop.run(kopf.operator())
+        with asyncio.Runner(loop_factory=uvloop.new_event_loop) as runner:
+            kopf.run(loop=runner.get_loop())
 
-Or this way:
+Or, on Python 3.12+, using ``loop_factory`` with :func:`asyncio.run`:
+
+.. code-block:: python
+
+    import asyncio
+    import kopf
+    import uvloop
+
+    def main() -> None:
+        asyncio.run(kopf.operator(), loop_factory=uvloop.new_event_loop)
+
+Or using uvloop's helper directly:
 
 .. code-block:: python
 
@@ -103,20 +115,14 @@ Or this way:
     import uvloop
 
     def main() -> None:
-        kopf.run(loop=uvloop.EventLoopPolicy().new_event_loop())
-
-Or this way:
-
-.. code-block:: python
-
-    import kopf
-    import uvloop
-
-    def main() -> None:
-        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-        kopf.run()
+        uvloop.run(kopf.operator())
 
 Or any other way the event loop prescribes in its documentation.
+
+.. note::
+    Avoid ``asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())``:
+    event loop policies are deprecated in Python 3.14 and scheduled for
+    removal in Python 3.16.
 
 Kopf's CLI (i.e. :command:`kopf run`) uses uvloop by default if it is installed. To disable this implicit behavior, either uninstall uvloop from Kopf's environment, or run Kopf explicitly from the code using the standard event loop.
 
