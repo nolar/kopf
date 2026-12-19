@@ -165,19 +165,31 @@ class PeeringSettings:
     to avoid double-processing and double-handling of the resources.
     """
 
-    lifetime: int = 60
-    """
-    For how long (in seconds) the operator's record is considered actual
-    by other operators before assuming that the corresponding operator
-    is not functioning and the paused state should be re-evaluated.
+    _lifetime: int = 60
 
-    The peered operators will update their records as long as they are running,
-    slightly faster than their records expires (5-10 seconds earlier).
+    @property
+    def lifetime(self) -> int:
+        """
+        For how long (in seconds) the operator's record is considered actual
+        by other operators before assuming that the corresponding operator
+        is not functioning and the paused state should be re-evaluated.
 
-    Note that it is the lifetime of the current operator. For operators that
-    do not communicate their lifetime (broken?), it is always assumed to be
-    60 seconds regardless of this operator's configuration (a hard-coded value).
-    """
+        The peered operators will update their records as long as they are running,
+        slightly faster than their records expires (5-10 seconds earlier).
+        The lifetime is rounded down to whole seconds, and must be at least 1s.
+
+        Note that it is the lifetime of the current operator. For operators that
+        do not communicate their lifetime (broken?), it is always assumed to be
+        60 seconds regardless of this operator's configuration (hard-coded).
+        """
+        return self._lifetime
+
+    @lifetime.setter
+    def lifetime(self, value: int) -> None:
+        lifetime = int(value)
+        if lifetime < 1:
+            raise ValueError(f"The peering lifetime must be at least 1 second, got {value!r}.")
+        self._lifetime = lifetime
 
     mandatory: bool = False
     """
