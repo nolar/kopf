@@ -182,6 +182,10 @@ async def continuous_watch(
 
         except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError):
             return
+        except errors.APIGoneError:
+            where = f'in {namespace!r}' if namespace is not None else 'cluster-wide'
+            logger.debug(f"Restarting the listing for {resource} {where}.")
+            return  # out of the regular stream, to the infinite stream.
 
         # Notify the watcher that the initial listing is over, even if there was nothing yielded.
         yield Bookmark.LISTED

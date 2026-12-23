@@ -46,24 +46,30 @@ async def namespace_observer(
 
     # Populate the namespaces atomically (instead of notifying on every item from the watch-stream).
     if not settings.scanning.disabled and not clusterwide:
-        try:
-            async for chunk, _ in fetching.fetch_objs(
-                settings=settings,
-                resource=resource,
-                namespace=None,
-                logger=logger,
-            ):
+        while True:
+            try:
+                async for chunk, _ in fetching.fetch_objs(
+                    settings=settings,
+                    resource=resource,
+                    namespace=None,
+                    logger=logger,
+                ):
+                    async with insights.revised:
+                        revise_namespaces(raw_bodies=chunk, insights=insights, namespaces=namespaces)
+                        insights.revised.notify_all()
+                    del chunk  # optional optimization: keep only one chunk in memory
+            except errors.APIGoneError:
+                logger.debug("Restarting the listing for namespaces.")
+                await asyncio.sleep(settings.watching.reconnect_backoff)
+                continue
+            except errors.APIForbiddenError:
+                logger.warning("Not enough permissions to list namespaces. "
+                               "Falling back to a list of namespaces which are assumed to exist: "
+                               f"{exact_namespaces!r}")
                 async with insights.revised:
-                    revise_namespaces(raw_bodies=chunk, insights=insights, namespaces=namespaces)
+                    insights.namespaces.update(exact_namespaces)
                     insights.revised.notify_all()
-                del chunk  # optional optimization: keep only one chunk in memory
-        except errors.APIForbiddenError:
-            logger.warning("Not enough permissions to list namespaces. "
-                           "Falling back to a list of namespaces which are assumed to exist: "
-                           f"{exact_namespaces!r}")
-            async with insights.revised:
-                insights.namespaces.update(exact_namespaces)
-                insights.revised.notify_all()
+            break
     else:
         async with insights.revised:
             insights.namespaces.update({None} if clusterwide else exact_namespaces)

@@ -96,3 +96,45 @@ async def test_too_many_requests_exception_new_style(
         events.append(event)
 
     assert len(events) == 0
+
+
+async def test_chunked_listing_restarts_on_410gone(kmock, settings, resource, namespace):
+    settings.watching.chunk_size = 1
+    settings.watching.reconnect_backoff = 0
+    kmock['list', resource, kmock.namespace(namespace), :1] << {
+        'items': [{'spec': 'p1'}],
+        'metadata': {'resourceVersion': 'v1', 'continue': 'token1'},
+    }
+    kmock['list', resource, kmock.namespace(namespace), :2] << 410 << {
+        'kind': 'Status', 'apiVersion': 'v1', 'status': 'Failure',
+        'reason': 'Expired', 'code': 410, 'message': 'Continue token expired',
+    }
+    kmock['list', resource, kmock.namespace(namespace), :3] << {
+        'items': [{'spec': 'p1'}],
+        'metadata': {'resourceVersion': 'v2', 'continue': 'token2'},
+    }
+    kmock['list', resource, kmock.namespace(namespace), :4] << {
+        'items': [{'spec': 'p2'}],
+        'metadata': {'resourceVersion': 'v2', 'continue': ''},
+    }
+    kmock['watch', resource, kmock.namespace(namespace)] << iter(STREAM_WITH_ERROR_410GONE)
+
+    events = [event async for event in infinite_watch(settings=settings,
+                                                      resource=resource,
+                                                      namespace=namespace,
+                                                      _iterations=2)]
+
+    assert len(kmock['list']) == 4
+    assert kmock['list', 0].params == {'limit': '1'}
+    assert kmock['list', 1].params == {'limit': '1', 'continue': 'token1'}
+    assert kmock['list', 2].params == {'limit': '1'}
+    assert kmock['list', 3].params == {'limit': '1', 'continue': 'token2'}
+    assert len(kmock['watch']) == 1
+    assert kmock['watch', 0].params['resourceVersion'] == 'v2'
+    assert events == [
+        {'type': None, 'object': {'spec': 'p1'}},
+        {'type': None, 'object': {'spec': 'p1'}},
+        {'type': None, 'object': {'spec': 'p2'}},
+        Bookmark.LISTED,
+        {'type': 'ADDED', 'object': {'spec': 'a'}},
+    ]
