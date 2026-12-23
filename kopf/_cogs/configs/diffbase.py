@@ -84,7 +84,11 @@ class DiffBaseStorage(conventions.StorageKeyMarkingConvention,
                 del annotations[annotation]
 
         # Restore all explicitly whitelisted extra-fields from the original body.
-        dicts.cherrypick(src=body, dst=essence, fields=extra_fields, picker=copy.deepcopy)
+        for field in extra_fields or []:
+            try:
+                dicts.cherrypick(src=body, dst=essence, fields=[field], picker=copy.deepcopy)
+            except TypeError:
+                pass  # a parent of the field is not a mapping, so there is nothing to track
 
         self.remove_empty_stanzas(cast(bodies.BodyEssence, essence))
 
@@ -138,6 +142,7 @@ class AnnotationsDiffBaseStorage(conventions.StorageKeyFormingConvention, DiffBa
     ) -> bodies.BodyEssence:
         essence = super().build(body=body, extra_fields=extra_fields)
         self.remove_annotations(essence, set(self.make_keys(self.key, body=body)))
+        self.remove_annotations(essence, {f'{self.prefix}/kopf-managed'})
         self.remove_empty_stanzas(essence)
         return essence
 
@@ -150,6 +155,14 @@ class AnnotationsDiffBaseStorage(conventions.StorageKeyFormingConvention, DiffBa
             encoded = body.metadata.annotations.get(full_key, None)
             decoded = json.loads(encoded) if encoded is not None else None
             if decoded is not None:
+                # A stored essence can hold what build() leaves out.
+                self.remove_annotations(decoded, {f'{self.prefix}/kopf-managed'})
+                self.remove_empty_stanzas(decoded)
+                for ignored_field in self.ignored_fields:
+                    try:
+                        dicts.remove(cast(dict[Any, Any], decoded), ignored_field)
+                    except TypeError:
+                        pass  # not a mapping, nothing to remove
                 return cast(bodies.BodyEssence, decoded)
         return None
 
@@ -211,6 +224,12 @@ class StatusDiffBaseStorage(DiffBaseStorage):
     ) -> bodies.BodyEssence | None:
         encoded: str | None = dicts.resolve(body, self.field, None)
         essence: bodies.BodyEssence | None = json.loads(encoded) if encoded is not None else None
+        if essence is not None:
+            for ignored_field in self.ignored_fields:
+                try:
+                    dicts.remove(cast(dict[Any, Any], essence), ignored_field)
+                except TypeError:
+                    pass  # not a mapping, nothing to remove
         return essence
 
     def store(
