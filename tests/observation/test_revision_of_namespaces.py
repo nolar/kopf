@@ -1,6 +1,10 @@
+import asyncio
+import contextlib
+
+from kopf._cogs.clients.errors import APIGoneError
 from kopf._cogs.structs.bodies import RawBody, RawEvent
-from kopf._cogs.structs.references import Insights
-from kopf._core.reactor.observation import revise_namespaces
+from kopf._cogs.structs.references import Insights, Resource
+from kopf._core.reactor.observation import namespace_observer, revise_namespaces
 
 
 def test_bodies_for_initial_population(registry):
@@ -126,3 +130,51 @@ def test_events_ignored_for_mismatching(registry):
     insights = Insights()
     revise_namespaces(insights=insights, namespaces=['ns*'], raw_events=[e1])
     assert not insights.namespaces
+
+
+async def test_namespace_observer_restarts_chunked_listing_on_410gone(
+        settings, mocker, assert_logs):
+    ns_resource = Resource('', 'v1', 'namespaces')
+    insights = Insights()
+    await insights.backbone.fill(resources=[ns_resource])
+    settings.watching.chunk_size = 1
+    settings.watching.reconnect_backoff = 0
+
+    calls = 0
+
+    async def fake_fetch_objs(**_):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield [{'metadata': {'name': 'ns1'}}], 'v1'
+            raise APIGoneError(
+                {'kind': 'Status', 'apiVersion': 'v1', 'status': 'Failure',
+                 'reason': 'Expired', 'code': 410, 'message': 'Continue token expired'},
+                status=410,
+                headers={},
+            )
+        yield [{'metadata': {'name': 'ns1'}}], 'v2'
+        yield [{'metadata': {'name': 'ns2'}}], 'v2'
+
+    async def fake_watcher(**_):
+        await asyncio.Event().wait()
+
+    mocker.patch('kopf._cogs.clients.fetching.fetch_objs', side_effect=fake_fetch_objs)
+    mocker.patch('kopf._core.reactor.queueing.watcher', side_effect=fake_watcher)
+
+    task = asyncio.create_task(namespace_observer(
+        clusterwide=False,
+        namespaces=['ns*'],
+        insights=insights,
+        settings=settings,
+    ))
+    try:
+        await asyncio.wait_for(insights.ready_namespaces.wait(), timeout=5)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert calls == 2
+    assert insights.namespaces == {'ns1', 'ns2'}
+    assert_logs(["Restarting the listing for namespaces"])

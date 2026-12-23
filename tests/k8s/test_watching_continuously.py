@@ -157,6 +157,30 @@ async def test_error_410gone_exits_normally(kmock, settings, resource, namespace
     assert_logs(["Restarting the watch-stream"])
 
 
+async def test_listing_410gone_exits_normally(kmock, settings, resource, namespace, assert_logs):
+    settings.watching.chunk_size = 1
+    kmock['list', resource, kmock.namespace(namespace), :1] << {
+        'items': [{'spec': 'a'}],
+        'metadata': {'resourceVersion': 'v1', 'continue': 'token1'},
+    }
+    kmock['list', resource, kmock.namespace(namespace), :2] << 410 << {
+        'kind': 'Status', 'apiVersion': 'v1', 'status': 'Failure',
+        'reason': 'Expired', 'code': 410, 'message': 'Continue token expired',
+    }
+
+    events = [event async for event in continuous_watch(settings=settings,
+                                                        resource=resource,
+                                                        namespace=namespace,
+                                                        operator_pause_waiter=asyncio.Future())]
+
+    assert len(kmock['list']) == 2
+    assert kmock['list', 0].params == {'limit': '1'}
+    assert kmock['list', 1].params == {'limit': '1', 'continue': 'token1'}
+    assert len(kmock['watch']) == 0
+    assert events == [{'type': None, 'object': {'spec': 'a'}}]
+    assert_logs(["Restarting the listing"])
+
+
 async def test_unknown_error_raises_exception(kmock, settings, resource, namespace):
     kmock['watch', resource, kmock.namespace(namespace)] << STREAM_WITH_ERROR_CODE << EOS
 
