@@ -744,3 +744,20 @@ async def test_original_body_is_not_modified_by_storing(storage, handler):
     state = State.from_storage(body=body, handlers=[handler], storage=storage)
     state.store(body=body, patch=patch, storage=storage)
     assert dict(body) == {}
+
+
+@pytest.mark.parametrize('suffix', ['', '+00:00'])
+@freezegun.freeze_time(TS0)
+async def test_timestamps_without_timezone_are_read_as_utc(storage, handler, suffix):
+    record = {
+        'started': f'2020-12-31T23:59:59.000000{suffix}',
+        'delayed': f'2021-01-01T00:00:00.123456{suffix}',
+        'stopped': f'2020-12-31T23:59:59.999999{suffix}',
+    }
+    body = Body({'status': {'kopf': {'progress': {'some-id': record}}}})
+    state = State.from_storage(body=body, handlers=[handler], storage=storage)
+    state = state.with_handlers([handler])
+    assert state[handler.id].runtime == TS0 - TSB
+    assert state[handler.id].sleeping
+    assert state.delays == [1.0]
+    assert state[handler.id].stopped == TSA

@@ -433,6 +433,10 @@ class MultiProgressStorage(ProgressStorage):
         for storage in self.storages:
             storage.touch(body=body, patch=patch, value=value)
 
+    def flush(self) -> None:
+        for storage in self.storages:
+            storage.flush()
+
     def clear(self, *, essence: bodies.BodyEssence) -> bodies.BodyEssence:
         for storage in self.storages:
             essence = storage.clear(essence=essence)
