@@ -2,8 +2,9 @@ import json
 
 import pytest
 
-from kopf._cogs.configs.progress import AnnotationsProgressStorage, NoWriteStatusProgressStorage, \
-                                        ProgressRecord, ProgressStorage, SmartProgressStorage, \
+from kopf._cogs.configs.progress import AnnotationsProgressStorage, MultiProgressStorage, \
+                                        NoWriteStatusProgressStorage, ProgressRecord, \
+                                        ProgressStorage, SmartProgressStorage, \
                                         StatusProgressStorage
 from kopf._cogs.structs.bodies import Body
 from kopf._cogs.structs.ids import HandlerId
@@ -374,3 +375,10 @@ def test_touching_via_status_storage_with_none_when_present(cls):
 
     assert patch
     assert patch['status']['my-dummy'] is None
+
+
+def test_flushing_via_multi_storage_flushes_all_children(mocker):
+    storages = [StatusProgressStorage(), StatusProgressStorage()]
+    mocks = [mocker.patch.object(storage, 'flush') for storage in storages]
+    MultiProgressStorage(storages).flush()
+    assert [mock.call_count for mock in mocks] == [1, 1]
