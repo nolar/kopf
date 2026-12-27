@@ -176,12 +176,15 @@ def diff_iter(
         case collections.abc.Mapping(), collections.abc.Mapping():
             a_keys = frozenset(a.keys())
             b_keys = frozenset(b.keys())
-            for key in (b_keys - a_keys if DiffScope.RIGHT in scope else ()):
-                yield from diff_iter(None, b[key], path=path+(key,), scope=scope)
-            for key in (a_keys - b_keys if DiffScope.LEFT in scope else ()):
-                yield from diff_iter(a[key], None, path=path+(key,), scope=scope)
-            for key in (a_keys & b_keys):
-                yield from diff_iter(a[key], b[key], path=path+(key,), scope=scope)
+            for key in (b.keys() if DiffScope.RIGHT in scope else ()):
+                if key not in a_keys:
+                    yield from diff_iter(None, b[key], path=path+(key,), scope=scope)
+            for key in (a.keys() if DiffScope.LEFT in scope else ()):
+                if key not in b_keys:
+                    yield from diff_iter(a[key], None, path=path+(key,), scope=scope)
+            for key in b.keys():
+                if key in a_keys:
+                    yield from diff_iter(a[key], b[key], path=path+(key,), scope=scope)
         case _:
             yield DiffItem(DiffOperation.CHANGE, path, a, b)
 

@@ -155,6 +155,13 @@ def test_custom_mappings_are_recursed():
     assert (DiffOperation.CHANGE, (), a, b) not in d
 
 
+def test_dicts_with_several_keys_in_insertion_order():
+    a = {'alpha': 100, 'beta': 200, 'gamma': 300}
+    b = {'beta': 201, 'alpha': 101, 'delta': 400}
+    d = diff(a, b)
+    assert [item.field for item in d] == [('delta',), ('gamma',), ('beta',), ('alpha',)]
+
+
 # A few examples of slightly more realistic non-abstracted use-cases below:
 def test_dicts_adding_label():
     body_before_labelling = {'metadata': {}}
