@@ -53,6 +53,7 @@ async def request(
         backoffs: float | Iterable[float] | None = None,
         context: auth.APIContext | None = None,  # injected by the decorator
         logger: typedefs.Logger,
+        preload: bool = False,  # read the body inside the retrying cycle: to retry its I/O errors
 ) -> aiohttp.ClientResponse:
     if context is None:  # for type-checking!
         raise RuntimeError("API instance is not injected by the decorator.")
@@ -85,6 +86,17 @@ async def request(
                 timeout=timeout,
             )
             await errors.check_response(response)  # but do not parse it!
+
+            # We want to catch & retry (sometimes) corrupted/incomplete response or read timeouts.
+            # For this, preload the response inside the retrying cycle, not outside in e.g. patch().
+            # But only for idempotent requests: otherwise, the operation is already performed
+            # (the status is 2xx), and repeating it can cause side effects, e.g. duplicates.
+            if preload:
+                try:
+                    await response.read()
+                except BaseException:  # including CancelledError from asyncio.timeout()
+                    response.close()
+                    raise
 
         # aiohttp raises a generic error if the session/transport is closed, so we try to guess.
         # NB: "session closed" will reset the retry counter and do the full cycle with the new creds.
@@ -140,6 +152,7 @@ async def get(
         payload: object | None = None,
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
+        idempotent: bool = True,
         logger: typedefs.Logger,
 ) -> Any:
     response = await request(
@@ -150,6 +163,7 @@ async def get(
         timeout=timeout,
         settings=settings,
         logger=logger,
+        preload=idempotent,
     )
     async with response:
         return await response.json()
@@ -163,6 +177,7 @@ async def post(
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
         backoffs: float | Iterable[float] | None = None,
+        idempotent: bool = False,
         logger: typedefs.Logger,
 ) -> Any:
     response = await request(
@@ -174,6 +189,7 @@ async def post(
         backoffs=backoffs,
         settings=settings,
         logger=logger,
+        preload=idempotent,
     )
     async with response:
         return await response.json()
@@ -186,6 +202,7 @@ async def patch(
         payload: object | None = None,
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
+        idempotent: bool = False,
         logger: typedefs.Logger,
 ) -> Any:
     response = await request(
@@ -196,6 +213,7 @@ async def patch(
         timeout=timeout,
         settings=settings,
         logger=logger,
+        preload=idempotent,
     )
     async with response:
         return await response.json()
@@ -208,6 +226,7 @@ async def delete(
         payload: object | None = None,
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
+        idempotent: bool = False,
         logger: typedefs.Logger,
 ) -> Any:
     response = await request(
@@ -218,6 +237,7 @@ async def delete(
         timeout=timeout,
         settings=settings,
         logger=logger,
+        preload=idempotent,
     )
     async with response:
         return await response.json()
@@ -259,6 +279,7 @@ async def stream(
             timeout=timeout,
             settings=settings,
             logger=logger,
+            preload=False,  # the body is endless; it is read & parsed line by line below
         )
     except asyncio.CancelledError:
         if cancelled_by_stopper and task.uncancel() == 0:

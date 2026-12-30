@@ -1,3 +1,5 @@
+import asyncio
+
 import freezegun
 import pytest
 
@@ -104,3 +106,38 @@ async def test_logs_are_logged_when_absent(
     assert_logs([
         r"Keep-alive in 'name0' (in 'ns'|cluster-wide): not found",
     ], prohibited=["patching"])
+
+
+async def test_cleaning_retries_the_read_errors(
+        kmock, settings, looptime, peering_resource, peering_namespace):
+    settings.peering.name = 'name0'
+    settings.networking.request_timeout = 1
+    settings.networking.error_backoffs = [10]
+    kmock.objects[peering_resource, peering_namespace, 'name0'] = {'status': {'id1': {}}}
+    json = kmock.headers({'Content-Type': 'application/json'})
+    kmock['patch'][:1] << json << (b"", lambda: asyncio.sleep(5), {})
+
+    peer = Peer(identity='id1')
+    await clean(peers=[peer], resource=peering_resource, settings=settings,
+                namespace=peering_namespace)
+
+    assert len(kmock) == 2  # the 1st patch timed out in the body, the 2nd went to the object
+    assert looptime == 1 + 10  # the read timeout + the backoff
+    assert kmock.objects[peering_resource, peering_namespace, 'name0'] == {'status': {}}
+
+
+async def test_touching_retries_the_read_errors(
+        kmock, settings, looptime, peering_resource, peering_namespace):
+    settings.peering.name = 'name0'
+    settings.networking.request_timeout = 1
+    settings.networking.error_backoffs = [10]
+    kmock.objects[peering_resource, peering_namespace, 'name0'] = {}
+    json = kmock.headers({'Content-Type': 'application/json'})
+    kmock['patch'][:1] << json << (b"", lambda: asyncio.sleep(5), {})
+
+    await touch(identity='id1', resource=peering_resource, settings=settings,
+                namespace=peering_namespace)
+
+    assert len(kmock) == 2  # the 1st patch timed out in the body, the 2nd went to the object
+    assert looptime == 1 + 10  # the read timeout + the backoff
+    assert kmock.objects[peering_resource, peering_namespace, 'name0']['status']['id1']

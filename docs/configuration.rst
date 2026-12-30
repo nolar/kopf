@@ -832,6 +832,7 @@ The framework retries TCP/SSL networking errors and HTTP 5xx errors
 ("the server is wrong") --- i.e. everything presumed to be temporary.
 Most HTTP 4xx errors ("the client is wrong") escalate immediately without
 retrying. HTTP 403 and 429 are exceptions and use the configured retries.
+Response reading timeouts and errors are retried for read-only requests only.
 
 The setting ``settings.networking.error_backoffs`` controls how many times
 and with what backoff interval (in seconds) the retries are performed.

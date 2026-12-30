@@ -259,6 +259,7 @@ async def touch(
         namespace=namespace,
         name=name,
         patch=patch,
+        idempotent=True,  # the merge-patch only (re)sets the values; repeating it is harmless
         logger=logger,
         silent=True,
     )
@@ -285,6 +286,7 @@ async def clean(
         namespace=namespace,
         name=name,
         patch=patch,
+        idempotent=True,  # the merge-patch only removes the keys; repeating it is harmless
         logger=logger,
         silent=True,
     )
