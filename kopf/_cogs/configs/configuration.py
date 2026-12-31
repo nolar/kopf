@@ -547,6 +547,9 @@ class NetworkingSettings:
     """
     How many times and with which delays (seconds) to retry the API errors.
 
+    There is no safety flooring: zero means hitting the API with no backoff
+    and is interpreted as the developer's explicit intention (no safeguards).
+
     For more information on the API errors retrying, see :doc:`api-retrying`.
     """
 
@@ -561,12 +564,25 @@ class NetworkingSettings:
 
     Regardless of the setting, the retry-after is always the minimum backoff
     (the request attempt never awaits shorter than what the server asked for),
-    up to ``max_retry_after``.
+    within ``min_retry_after`` and ``max_retry_after``.
+    """
+
+    min_retry_after: float | None = 0.1
+    """
+    The shortest server-suggested retry-after to obey (in seconds).
+
+    Applies only to server-side retry-after headers, not to configured backoffs.
+
+    This is to prevent API flooding if the server responds with the past dates
+    (that is already the server's error, but we do not want to make it worse).
+    This should not happen normally. ``None`` disables the flooring.
     """
 
     max_retry_after: float | None = 5 * 60
     """
     The longest server-suggested retry-after to obey (in seconds).
+
+    Applies only to server-side retry-after headers, not to configured backoffs.
 
     Longer retry-after values are reduced to this limit, so that misinterpreted
     or misparsed server responses cannot stall the operator. This should not

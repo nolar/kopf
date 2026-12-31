@@ -927,7 +927,14 @@ the ``Retry-After`` header, either in seconds or as an HTTP date, or from
 when its own backoff interval is longer than the server-requested interval.
 If ``True``, the server-provided interval will be used. If ``False`` (default),
 Kopf's longer backoff interval will be used. Either way, the backoff interval
-will never be shorter than what the server requested, up to the limit below.
+will never be shorter than what the server requested, within the limits below.
+
+``settings.networking.min_retry_after`` (seconds or ``None``) is the shortest
+server-requested interval to obey. Shorter intervals are raised to this limit,
+so that zero intervals or dates in the past cannot flood the API with retries.
+This should not happen normally. The default is 0.1 seconds.
+``None`` disables the limit. It does not apply to Kopf's own backoff intervals:
+zero intervals in ``settings.networking.error_backoffs`` are used as is.
 
 ``settings.networking.max_retry_after`` (seconds or ``None``) limits
 the server-requested interval. Longer intervals are reduced to this limit,

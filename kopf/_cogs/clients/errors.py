@@ -46,10 +46,14 @@ def get_retry_delay(
         backoff: float,
         retry_after: int | None,
         enforce_retry_after: bool,
+        min_retry_after: float | None,
         max_retry_after: float | None,
 ) -> float:
     """
     Apply a server-suggested delay to a local backoff.
+
+    The server-suggested delay is raised to ``min_retry_after`` (unless ``None``),
+    so that a zero or past-date server response cannot flood the API with retries.
 
     The server-suggested delay is limited by ``max_retry_after`` (unless ``None``),
     so that a misinterpreted or misparsed server response cannot stall the operator.
@@ -57,8 +61,10 @@ def get_retry_delay(
     if retry_after is None:
         return backoff
     delay: float = retry_after
+    if min_retry_after is not None:
+        delay = max(0, max(min_retry_after, delay))  # never negative
     if max_retry_after is not None:
-        delay = max(0, min(delay, max_retry_after))
+        delay = max(0, min(delay, max_retry_after))  # never negative
     if enforce_retry_after:
         return delay
     return max(backoff, delay)

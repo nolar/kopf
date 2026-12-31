@@ -125,6 +125,7 @@ async def request(
                         backoff=backoff,
                         retry_after=retry_after,
                         enforce_retry_after=settings.networking.enforce_retry_after,
+                        min_retry_after=settings.networking.min_retry_after,
                         max_retry_after=settings.networking.max_retry_after,
                     )
                     if settings.networking.enforce_retry_after or adjusted_backoff != backoff:

@@ -227,7 +227,7 @@ async def test_retry_after_overrides_backoffs_when_longer(caplog,
 
 
 @pytest.mark.parametrize('status, retry_after, expected', [
-    pytest.param(429, '0', 0, id='too-many-requests-zero'),
+    pytest.param(429, '0', 0.1, id='too-many-requests-zero-floored'),
     pytest.param(429, '999999', 300, id='too-many-requests-capped'),
     pytest.param(503, '10', 10, id='server-unavailable'),
     pytest.param(503, '999999', 300, id='server-unavailable-capped'),
@@ -269,19 +269,25 @@ async def test_retry_after_is_capped(
 
 
 @pytest.mark.parametrize('enforce_retry_after', [True, False])
-@pytest.mark.parametrize('max_retry_after, expected', [
-    pytest.param(60, 60, id='lower-limit'),
-    pytest.param(None, 999999, id='no-limit'),
+@pytest.mark.parametrize('headers, min_retry_after, max_retry_after, expected', [
+    pytest.param({'Retry-After': '999999'}, 0.1, 60, 60, id='lower-cap'),
+    pytest.param({'Retry-After': '999999'}, 0.1, None, 999999, id='no-cap'),
+    pytest.param({'Retry-After': '0'}, 1, 300, 1, id='raised-floor'),
+    pytest.param({'Retry-After': '0'}, 0, 300, 0, id='zero-floor'),
+    pytest.param({'Retry-After': '0'}, None, 300, 0, id='no-floor'),
+    pytest.param({'Retry-After': '10'}, 1, 300, 10, id='above-floor'),
+    pytest.param({'Retry-After': 'Wed, 21 Oct 2015 07:28:00 GMT'}, 1, 300, 1, id='past-date-floored'),
+    pytest.param({}, 10, 300, 0, id='no-header-not-floored'),
 ])
-async def test_retry_after_cap_is_configurable(
-        settings, logger, kmock, sleep, enforce_retry_after, max_retry_after, expected):
-    kmock['get /url'] << 429 << kmock.headers({'Retry-After': '999999'}) << {
-        'kind': 'Status',
-    }
+async def test_retry_after_limits_are_configurable(
+        settings, logger, kmock, sleep,
+        enforce_retry_after, headers, min_retry_after, max_retry_after, expected):
+    kmock['get /url'] << 429 << kmock.headers(headers) << {'kind': 'Status'}
 
     settings.networking.enforce_retry_after = enforce_retry_after
+    settings.networking.min_retry_after = min_retry_after
     settings.networking.max_retry_after = max_retry_after
-    settings.networking.error_backoffs = [5]
+    settings.networking.error_backoffs = [0]  # so that our own backoff does not hide the limits
     with pytest.raises(APIError):
         await request('get', '/url', settings=settings, logger=logger)
 
@@ -327,26 +333,30 @@ async def test_capped_retry_after_does_not_shorten_longer_own_backoff_unless_enf
     assert [call.args[0] for call in sleep.call_args_list] == [expected]
 
 
-@pytest.mark.parametrize('enforce_retry_after, expected', [
-    pytest.param(True, 0, id='enforced'),
-    pytest.param(False, 5, id='not-enforced'),
+@pytest.mark.parametrize('min_retry_after, floored', [
+    pytest.param(None, 0, id='no-floor'),
+    pytest.param(0, 0, id='zero-floor'),
+    pytest.param(0.1, 0.1, id='default-floor'),
 ])
+@pytest.mark.parametrize('enforce_retry_after', [True, False])
 @pytest.mark.parametrize('headers, payload', [
     pytest.param({'Retry-After': '0'}, {'kind': 'Status'}, id='new-style'),
     pytest.param({}, {'kind': 'Status', 'details': {'retryAfterSeconds': 0}}, id='old-style'),
 ])
-async def test_zero_retry_after_retries_immediately_only_when_enforced(
+async def test_zero_retry_after_is_floored_only_when_enforced(
         assert_logs, settings, logger, kmock, sleep, headers, payload,
-        enforce_retry_after, expected):
+        enforce_retry_after, min_retry_after, floored):
     kmock['get /url'] << 429 << kmock.headers(headers) << payload
 
     settings.networking.enforce_retry_after = enforce_retry_after
+    settings.networking.min_retry_after = min_retry_after
     settings.networking.error_backoffs = [5]
     with pytest.raises(APIError):
         await request('get', '/url', settings=settings, logger=logger)
 
+    expected = floored if enforce_retry_after else 5
     assert [call.args[0] for call in sleep.call_args_list] == [expected]
-    override = "Overriding the backoff 5s with the retry-after 0s"
+    override = f"Overriding the backoff 5s with the retry-after {floored}s"
     if enforce_retry_after:
         assert_logs([override])
     else:
