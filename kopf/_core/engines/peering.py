@@ -53,14 +53,17 @@ from kopf._cogs.structs import bodies, patches, references
 
 logger = logging.getLogger(__name__)
 
-# HTTP 401 and 403 are excluded on purpose: 401 escalates only after re-authentication fails,
-# and 403 means missing permissions, which waiting does not fix.
+# HTTP 401 is excluded on purpose: 401 escalates only after re-authentication fails.
 PEERING_TEMPORARY_ERRORS = (
-    aiohttp.ClientConnectionError,
+
+    # Special case: 403s are common when a K8s API component reloads/upgrades, so we retry normally.
+    # But for the peering CRD, 403s is terminal: no permission (there is no API server behind it).
+    # Escalate, let the pod die, and let the developers/devops fix the permissions.
+    *[exc for exc in api.DEFAULT_RETRYABLE_ERRORS if not issubclass(exc, errors.APIForbiddenError)],
+
+    # Special case: normally, a request with corrupted/incomplete response is non-retryable
+    # since it can cause side effects. For peering, we tolerate it and go to the next cycle.
     aiohttp.ClientPayloadError,
-    errors.APIServerError,
-    errors.APITooManyRequestsError,
-    TimeoutError,
 )
 
 Identity = NewType('Identity', str)
