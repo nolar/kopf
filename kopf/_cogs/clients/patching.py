@@ -13,6 +13,7 @@ async def patch_obj(
         patch: patches.Patch,
         logger: typedefs.Logger,
         silent: bool = False,
+        retries: api.Retries | None = None,
         idempotent: bool = False,
 ) -> tuple[bodies.RawBody | None, patches.Patch | None]:
     """
@@ -52,6 +53,7 @@ async def patch_obj(
                 headers={'Content-Type': 'application/merge-patch+json'},
                 payload=body_patch,
                 settings=settings,
+                retries=retries,
                 idempotent=idempotent,
                 logger=logger,
             )
@@ -65,6 +67,7 @@ async def patch_obj(
                 headers={'Content-Type': 'application/merge-patch+json'},
                 payload=status_patch,
                 settings=settings,
+                retries=retries,
                 idempotent=idempotent,
                 logger=logger,
             )
@@ -107,6 +110,7 @@ async def patch_obj(
                     headers={'Content-Type': 'application/json-patch+json'},
                     payload=ops,
                     settings=settings,
+                    retries=retries,
                     idempotent=idempotent,
                     logger=logger,
                 )
@@ -137,6 +141,7 @@ async def patch_obj(
                     headers={'Content-Type': 'application/json-patch+json'},
                     payload=ops,
                     settings=settings,
+                    retries=retries,
                     idempotent=idempotent,
                     logger=logger,
                 )

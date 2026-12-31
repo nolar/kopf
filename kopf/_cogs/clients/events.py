@@ -81,7 +81,7 @@ async def post_event(
             payload=body,
             logger=logger,
             settings=settings,
-            backoffs=backoffs,
+            retries=None if backoffs is None else api.Retries(backoffs),
         )
 
     # Events are helpful but auxiliary, they should not fail the handling cycle.
