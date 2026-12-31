@@ -562,6 +562,10 @@ class NetworkingSettings:
     There is no safety flooring: zero means hitting the API with no backoff
     and is interpreted as the developer's explicit intention (no safeguards).
 
+    In peering keep-alive, the last value is used eternally until success.
+    If that last or the only value is 0, it can cause API flooding.
+    For safety, never use 0, prefer 0.1 as the floor, but the choice is yours. 
+
     For more information on the API errors retrying, see :doc:`api-retrying`.
     """
 
