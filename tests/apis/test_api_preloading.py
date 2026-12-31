@@ -5,9 +5,13 @@ A slow body is simulated by a stream with an empty first chunk and a pause after
 the status and headers come immediately, the body itself comes a few seconds later.
 So, the time when the request returns shows whether the body was preloaded or not.
 A read timeout in the middle of such a body shows whether its errors are retried.
+
+A corrupted body is simulated by declaring a gzip encoding for a non-gzipped body:
+the status and headers are parsed fine, but the body fails when read and decoded.
 """
 import asyncio
 
+import aiohttp
 import pytest
 
 from kopf._cogs.clients.api import delete, get, patch, post, request, stream
@@ -76,6 +80,53 @@ async def test_unpreloaded_read_errors_are_not_retried(
             await response.read()
     assert len(kmock) == 1
     assert looptime == 1  # the read timeout, no backoff
+
+
+@pytest.mark.parametrize('status', [200, 400])
+async def test_preloaded_payload_errors_are_retried(
+        kmock, settings, logger, looptime, status):
+    gzip = kmock.headers({'Content-Encoding': 'gzip'})  # but not gzipped: a corrupted body
+    kmock['/url'][:1] << status << gzip << b'{"a": 1}'
+    kmock['/url'] << {"c": 3}
+    settings.networking.error_backoffs = [10]
+
+    response = await request('get', '/url', settings=settings, logger=logger, preload=True)
+
+    async with response:
+        assert await response.json() == {"c": 3}
+
+    assert len(kmock) == 2
+    assert looptime == 10  # the backoff only
+
+
+async def test_unpreloaded_payload_errors_in_regular_responses_are_not_retried(
+        kmock, settings, logger, looptime):
+    gzip = kmock.headers({'Content-Encoding': 'gzip'})  # but not gzipped: a corrupted body
+    kmock['/url'][:1] << gzip << b'{"a": 1}'
+    kmock['/url'] << {"c": 3}
+    settings.networking.error_backoffs = [10]
+
+    response = await request('get', '/url', settings=settings, logger=logger, preload=False)
+
+    async with response:
+        with pytest.raises(aiohttp.ClientPayloadError):
+            await response.read()
+    assert len(kmock) == 1
+    assert looptime == 0  # no backoff
+
+
+async def test_unpreloaded_payload_errors_in_error_responses_are_not_retried(
+        kmock, settings, logger, looptime):
+    gzip = kmock.headers({'Content-Encoding': 'gzip'})  # but not gzipped: a corrupted body
+    kmock['/url'][:1] << 400 << gzip << b'{"a": 1}'
+    kmock['/url'] << {"c": 3}
+    settings.networking.error_backoffs = [10]
+
+    with pytest.raises(aiohttp.ClientPayloadError):
+        await request('get', '/url', settings=settings, logger=logger, preload=False)
+
+    assert len(kmock) == 1
+    assert looptime == 0  # no backoff
 
 
 @pytest.mark.parametrize('fn, kwargs', [

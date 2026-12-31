@@ -109,8 +109,13 @@ async def request(
             raise
 
         # During k8s upgrades, API might throw 403 Forbidden. Use retries for this error as well.
-        except (aiohttp.ClientConnectionError, errors.APIServerError, TimeoutError,
-                errors.APIForbiddenError, errors.APITooManyRequestsError) as e:
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, errors.APIServerError,
+                TimeoutError, errors.APIForbiddenError, errors.APITooManyRequestsError) as e:
+
+            # Truncated/corrupted bodies are retried only for idempotent requests: otherwise,
+            # the operation might have been performed and repeating it can cause side effects.
+            if isinstance(e, aiohttp.ClientPayloadError) and not preload:
+                raise
 
             # If we are asked to retry later, do so, and obey the requested backoff.
             if isinstance(e, errors.APIError):
