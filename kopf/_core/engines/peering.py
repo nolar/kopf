@@ -53,6 +53,7 @@ from kopf._cogs.structs import bodies, patches, references
 
 logger = logging.getLogger(__name__)
 
+# todo: aiohttp.ClientPayloadError is never escalated at all; add it there?
 # HTTP 401 is excluded on purpose: 401 escalates only after re-authentication fails.
 PEERING_TEMPORARY_ERRORS = (
 
@@ -287,6 +288,7 @@ async def keepalive(
             # so that we send the freshest possible timestamp in the payload. If not pre-slept here,
             # it will pre-sleep inside the request, but the payload will be older than it could be.
             # NB: strictly before the `actual` timestamps are captured!
+            # todo: simulate this config, see if it logs & sleeps as expected, the ts must be fresh
             presleep = retries.get_presleep()
             if presleep:
                 logger.debug(f"Keep-alive pre-sleeps {presleep}s.")  # todo: remove these logs, only for debugging
@@ -308,6 +310,7 @@ async def keepalive(
 
             # Whatever is the current backoff, cut at the safety margin (10s or 20% of lifetime) —
             # the payload expires then, it makes no sense to post the expired payload anymore.
+            # if last_expires is not None and last_expires > curr_started:  # not yet expired?
             if record_expired.is_off() and posted is not None:
                 deadline = min(posted.give_up, actual.give_up)  # even if in the past => timeout & pause instantly
             else:
@@ -326,6 +329,7 @@ async def keepalive(
 
                 # If we were suspended and just woke up, escalate too, even if touch() passed.
                 # The payload could have been delivered, but it is expired by now.
+                # todo: is it needed? or do we just post a new payload asap? this branch adds extra hacky testing.
                 if loop.time() >= actual.give_up:
                     raise TimeoutError("An internal timeout for success after deadline. Users do not see it.")
 
@@ -338,6 +342,9 @@ async def keepalive(
             # They will activate soon. So, we must pause beforehand until our record refreshes.
             # Note that aiohttp's I/O timeout errors are retried internally in api.request().
             except TimeoutError:
+                # todo: reconsider: do not pause on code path (TimeoutError),
+                #               pause on the state instead (now >= deadline).
+                #               maybe recover in the same place with the same logic, too.
                 logger.debug("Peering has reached the deadline of the record expiration. Retrying.")  #todo: remove
                 if record_expired.is_off():
                     logger.warning(f"Keep-alive {where} failed to refresh within the safety margin. "
@@ -346,6 +353,7 @@ async def keepalive(
                 outage = True  # affects the log phrasing at recovery, not the logic
 
             else:
+                # todo: how do we deal with 404s? why did we suppress this before?
                 # 404s are non-retryable and escalate from API calls, but the keep-alive treats them as a semi-success.
                 # This would keep the backoffs from the past errors. Instead, reset the state as if patched normally.
                 retries.mark_success()
@@ -387,6 +395,9 @@ async def keepalive(
             # Only remove our record if we have posted one at all, and only if it is still alive.
             # Cap the removal attempts at the record auto-expiration, no need to try beyond that.
             if posted is not None and posted.expires > loop.time():
+                # todo: shield() protects against timeout. why is shield() here at all?
+                #       shielding explained here: https://github.com/nolar/kopf/issues/114
+                #       check if the issue remains at all: do e2e tests freeze after the previous e2e?
                 # NB: Timeout must be strictly inside shielding! Otherwise it is ignored.
                 await asyncio.shield(asyncio.wait_for(
                     touch(

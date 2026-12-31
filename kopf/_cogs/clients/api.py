@@ -42,6 +42,7 @@ class Failure(NamedTuple):
     is_adjusted: bool
 
 
+# todo: RetryTracker? BackoffTracker?
 class Retries(collections.abc.Iterator[Attempt]):
     """
     A state tracker for API attempts & retries & backoffs.
@@ -76,6 +77,9 @@ class Retries(collections.abc.Iterator[Attempt]):
         self._count = len(backoffs) + 1 if isinstance(backoffs, collections.abc.Sized) else None
         self.mark_success()  # fill the runtime state as if reset anew
 
+    # TODO: it does not move the state forward, so not a real iterator (because infinite).
+    #       -> turn this into .attempt and `while retries.can_run():…`
+    #           or maybe: `while (attempt := retries.attempt) is not None: …`?
     def __next__(self) -> Attempt:
         now = asyncio.get_running_loop().time()
         return Attempt(attempt=self._failure_count + 1, started=now)
@@ -110,6 +114,7 @@ class Retries(collections.abc.Iterator[Attempt]):
 
     def mark_success(self) -> None:
         """Register an API success. Resets the state of the tracker."""
+        # A success resets the whole state to the initial one, making it ready for reuse.
         self._failure_count = 0
         self._scheduled_at = None  # the 1st try goes asap
         self._backoffs_iter = iter(self._backoffs)
@@ -220,6 +225,12 @@ async def request(
                              "from the previous backoff.")
                 await asyncio.sleep(presleep)
 
+            if 'default/kopfpeerings/default' in url:  # todo: remove; only for debuggin
+                if attempt.attempt <= 3: #1..3 fail, 4 succeeds
+                    # raise TimeoutError("boo")
+                    raise errors.APINotFoundError(status=404, headers={})
+                    raise errors.APIServerError(status=511, headers={})
+                    # raise errors.APIForbiddenError(status=403, headers={})
             if attempt.attempt > 1:
                 logger.debug(f"Request attempt {idx}: {what}")
 
@@ -265,6 +276,8 @@ async def request(
                 logger.error(f"Request attempt {idx} failed; SSL closed; will re-authenticate: {what}")
                 raise errors.APISessionClosed("SSL data stream is closed.") from e
 
+            # todo: turn it into a context manager, which catches & suppresses the relevant exceptions itself,
+            #       ignores & escalates others.
             original_backoff, adjusted_backoff, is_adjusted = retries.mark_failure(
                 e,
                 enforce_retry_after=settings.networking.enforce_retry_after,
@@ -282,6 +295,8 @@ async def request(
                 logger.error(f"Request attempt {idx} failed; will retry: {what} -> {e!r}")
                 await asyncio.sleep(adjusted_backoff)  # non-awakable! but still cancellable.
         else:
+            # todo: turn it into a context manager, which catches & suppresses the relevant exceptions itself,
+            #       ignores & escalates others. the ctx manager should return the current Attempt?
             retries.mark_success()
             if attempt.attempt > 1:
                 logger.debug(f"Request attempt {idx} succeeded: {what}")
