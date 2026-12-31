@@ -248,12 +248,21 @@ class KeepaliveRetries(api.Retries):
             yield lastseen
 
 
+# We might not use all of them, but having them together at hand is helpful for debugging.
+class KeepaliveTimes(NamedTuple):
+    started: float  # when was our record timestamped (matches the payload in ISO UTC time)
+    refresh: float  # when to start refreshing in advance, at 50-60% lifetime
+    give_up: float  # when to give up and pause, at lifetime-10s or 80% lifetime
+    expires: float  # when standbys believe we are offline, at 100% lifetime by definition
+
+
 async def keepalive(
         *,
         namespace: references.Namespace,
         resource: references.Resource,
         identity: Identity,
         settings: configuration.OperatorSettings,
+        record_expired: aiotoggles.Toggle,
 ) -> NoReturn:
     """
     An ever-running coroutine to regularly send our own keep-alive status for the peers.
@@ -265,42 +274,111 @@ async def keepalive(
     # However, the payload (our deadline) changes on every attempt using the freshest possible time.
     retries = KeepaliveRetries(settings.networking.error_backoffs)
 
-    last_attempt_at: float | None = None
-    last_success_at: float | None = None
+    # The last posted record, as seen & treated by other peers. None means no single success yet.
+    posted: KeepaliveTimes | None = None
+
+    # Was there a preceding failure/deadline? Affects the log phrasing only, not the logic.
+    # Mainly for this case: when mandatory=True, we start paused but outage=False, then we resume.
+    outage = False
+
     try:
         while True:
-            try:
-                # Grant internal (API client's) attempts on every external (keep-alive's) cycle.
-                retries.set_limit(1)
+            # Optional: sleep until the next scheduled attempt (respecting backoffs & Retry-After).
+            # so that we send the freshest possible timestamp in the payload. If not pre-slept here,
+            # it will pre-sleep inside the request, but the payload will be older than it could be.
+            # NB: strictly before the `actual` timestamps are captured!
+            presleep = retries.get_presleep()
+            if presleep:
+                logger.debug(f"Keep-alive pre-sleeps {presleep}s.")  # todo: remove these logs, only for debugging
+            await asyncio.sleep(retries.get_presleep() or 0)
 
-                # Patch at most once with the freshest timestamp.
-                last_attempt_at = loop.time()
-                await touch(
-                    identity=identity,
-                    settings=settings,
-                    resource=resource,
-                    namespace=namespace,
-                    retries=retries,  # shared across attempts
-                )
+            # Grant internal (API client's) attempts on every external (keep-alive's) cycle.
+            retries.set_limit(1)
+
+            # "Current" is what we are trying to post in this cycle, in at most one attempt.
+            # Timestamps are in the loop's time, though the value posted is the ISO UTC timestamp.
+            # A little jitter is added to evenly distribute the keep-alives over time.
+            lifetime = settings.peering.lifetime
+            actual = KeepaliveTimes(
+                started=(now := loop.time()),
+                refresh=now + lifetime * random.randint(50, 60) / 100,
+                give_up=now + lifetime - min(10, lifetime / 5),
+                expires=now + lifetime,
+            )
+
+            # Whatever is the current backoff, cut at the safety margin (10s or 20% of lifetime) —
+            # the payload expires then, it makes no sense to post the expired payload anymore.
+            if record_expired.is_off() and posted is not None:
+                deadline = min(posted.give_up, actual.give_up)  # even if in the past => timeout & pause instantly
+            else:
+                deadline = actual.give_up  # pre-paused or 1st time, the last deadline does not matter
+
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await touch(
+                        lifetime=lifetime,
+                        identity=identity,
+                        settings=settings,
+                        resource=resource,
+                        namespace=namespace,
+                        retries=retries,  # shared across attempts
+                    )
+
+                # If we were suspended and just woke up, escalate too, even if touch() passed.
+                # The payload could have been delivered, but it is expired by now.
+                if loop.time() >= actual.give_up:
+                    raise TimeoutError("An internal timeout for success after deadline. Users do not see it.")
 
             # We expect this: an exit after the 1st attempt without returning any fake response.
             # Do nothing: go to the next iteration with newer timestamps. See `KeepaliveRetries`.
             except KeepaliveRetriesExceeded:
                 pass
 
-            else:
-                last_success_at = last_attempt_at
+            # Our last active record is about to expire in the eyes of the standby operators.
+            # They will activate soon. So, we must pause beforehand until our record refreshes.
+            # Note that aiohttp's I/O timeout errors are retried internally in api.request().
+            except TimeoutError:
+                logger.debug("Peering has reached the deadline of the record expiration. Retrying.")  #todo: remove
+                if record_expired.is_off():
+                    logger.warning(f"Keep-alive {where} failed to refresh within the safety margin. "
+                                   "Pausing the streaming events intake.")
+                    await record_expired.turn_to(True)
+                outage = True  # affects the log phrasing at recovery, not the logic
 
+            else:
                 # 404s are non-retryable and escalate from API calls, but the keep-alive treats them as a semi-success.
                 # This would keep the backoffs from the past errors. Instead, reset the state as if patched normally.
                 retries.mark_success()
 
-                # How often do we update. Keep limited to avoid k8s api flooding.
-                # Should be slightly less than the lifetime, enough for a patch request to finish.
-                # A little jitter is added to evenly distribute the keep-alives over time.
-                lifetime = settings.peering.lifetime
-                duration = min(lifetime, max(1, lifetime - random.randint(5, 10)))
-                await asyncio.sleep(max(1, duration))
+                # Do some preparations for the resuming (if happening) strictly before the `posted=actual` update.
+                # "Skew" is an assumption of the clock skew between operators (should not be big for timed logic).
+                # "Wait" is the assumption of how fast our update reaches the standbys and they react (i.e., turn off).
+                assert posted is not actual, "Peering code is corrupted: calculate the delay before the rollover."
+                skew, wait = 2.0, 2.0  # the same for simplicity, but can differ (if later made configurable)
+                standbys_maybe_active = posted is None or loop.time() >= posted.expires - skew
+                resume_delay = wait if standbys_maybe_active else 0
+
+                # On success, remember the timestamps as seen and interpreted by other peers, but in our local time.
+                posted = actual
+
+                # Restore the normal functioning of the operator. But give the standbys some fair time to react.
+                # NB: We cannot log or say that we are resuming the events intake: there could be other blockers.
+                if record_expired.is_on():
+                    when = f"in {resume_delay:.1f} seconds" if resume_delay else "now"
+                    if outage:  # beware the different log levels
+                        logger.info(f"Keep-alive {where} has recovered from an outage; resuming {when}.")
+                    else:
+                        logger.debug(f"Keep-alive {where} has published the record; resuming {when}.")
+                    await asyncio.sleep(resume_delay)
+                    await record_expired.turn_to(False)
+                outage = False
+
+                # Sleep peacefully until the next graceful refresh.
+                # Skip the sleep if already past the refresh time, and go straight to new posting.
+                logger.debug(f"Keep-alive sleeps {actual.refresh - loop.time():.2f}s till refresh."
+                             f" The plan was {actual.refresh - actual.started:.2f}s.")  # todo: rephrase/remove?
+                await asyncio.sleep(actual.refresh - loop.time())
+
     finally:
         # At exit, use the regular multi-retry backoffs, not the single-try keepalive ones.
         # But continue the existing backoffs if they were started by the main cycle, in order to respect the server.
@@ -308,8 +386,7 @@ async def keepalive(
         try:
             # Only remove our record if we have posted one at all, and only if it is still alive.
             # Cap the removal attempts at the record auto-expiration, no need to try beyond that.
-            last_expires_at = None if last_success_at is None else last_success_at + settings.peering.lifetime
-            if last_expires_at is not None and last_expires_at > loop.time():
+            if posted is not None and posted.expires > loop.time():
                 # NB: Timeout must be strictly inside shielding! Otherwise it is ignored.
                 await asyncio.shield(asyncio.wait_for(
                     touch(
@@ -320,7 +397,7 @@ async def keepalive(
                         lifetime=0,
                         retries=retries,  # shared across attempts
                     ),
-                    timeout=last_expires_at - loop.time(),
+                    timeout=posted.expires - loop.time(),
                 ))
         except TimeoutError:
             logger.warning("Couldn't remove self from the peering. Ignoring. "
@@ -328,7 +405,8 @@ async def keepalive(
         except asyncio.CancelledError:
             pass  # cancellations are treated as normal exiting
         except Exception:
-            logger.exception("Couldn't remove self from the peering. Ignoring.")
+            logger.exception(f"Couldn't remove self from the peering. Ignoring. "
+                             "The keep-alive is exiting and can do nothing about it.")
 
 
 async def touch(
