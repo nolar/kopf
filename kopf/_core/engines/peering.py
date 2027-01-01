@@ -40,27 +40,31 @@ import logging
 import os
 import random
 from collections.abc import Iterable
-from typing import Any, NewType, NoReturn, cast
+from typing import Any, Iterator, NamedTuple, NewType, NoReturn, cast
 
 import aiohttp
 import iso8601
 
 from kopf._cogs.aiokits import aiotasks, aiotime, aiotoggles
-from kopf._cogs.clients import errors, patching
+from kopf._cogs.clients import api, errors, patching
 from kopf._cogs.configs import configuration
 from kopf._cogs.helpers import hostnames
 from kopf._cogs.structs import bodies, patches, references
 
 logger = logging.getLogger(__name__)
 
-# HTTP 401 and 403 are excluded on purpose: 401 escalates only after re-authentication fails,
-# and 403 means missing permissions, which waiting does not fix.
+# todo: aiohttp.ClientPayloadError is never escalated at all; add it there?
+# HTTP 401 is excluded on purpose: 401 escalates only after re-authentication fails.
 PEERING_TEMPORARY_ERRORS = (
-    aiohttp.ClientConnectionError,
+
+    # Special case: 403s are common when a K8s API component reloads/upgrades, so we retry normally.
+    # But for the peering CRD, 403s is terminal: no permission (there is no API server behind it).
+    # Escalate, let the pod die, and let the developers/devops fix the permissions.
+    *[exc for exc in api.DEFAULT_RETRYABLE_ERRORS if not issubclass(exc, errors.APIForbiddenError)],
+
+    # Special case: normally, a request with corrupted/incomplete response is non-retryable
+    # since it can cause side effects. For peering, we tolerate it and go to the next cycle.
     aiohttp.ClientPayloadError,
-    errors.APIServerError,
-    errors.APITooManyRequestsError,
-    TimeoutError,
 )
 
 Identity = NewType('Identity', str)
@@ -188,52 +192,232 @@ async def process_peering_event(
             logger.warning(f"Touching the expired peers {where} failed; will retry later: {e!r}")
 
 
+class KeepaliveRetriesExceeded(Exception):
+    """
+    An internal signaler to escape out of the retries tracker back into
+    the keep-alive eternal cycle. Normally, ``StopIteration`` might work,
+    but this brings uncertainty to the result of the API patch/request() call:
+    at the end of the for-cycle, we exit, but no meaningful response can exist.
+    For this reason, the API routines must work until succeeded or failed.
+    It is easier to escalate with an expected exception and catch it below.
+    """
+    pass
+
+
+class KeepaliveRetries(api.Retries):
+    """
+    Unlike regular retries/backoffs, keep-alive never ends. This leads to:
+    - The last seen backoff is used forever after depletion of the settings.
+    - The keepalive backoffs are thus "unsized", so it logs #i instead of #i/n.
+    - It gives at most 1 "internal" retry before escalation (in the API client),
+      but resets on every attempt with a renewed payload (deadline timestamps).
+    """
+    _remaining: int | None  # None means unlimited, i.e. regular backoffs
+
+    def __init__(self, backoffs: float | Iterable[float]) -> None:
+        super().__init__(backoffs, errors=PEERING_TEMPORARY_ERRORS)
+        self._remaining = None
+        self._count = None  # we are unsized, we know this in advance
+
+    def __next__(self) -> api.Attempt:
+        # Is it limited and the limit is reached? Then stop trying until the limit reset.
+        if self._remaining is not None and self._remaining == 0:
+            raise KeepaliveRetriesExceeded
+        if self._remaining is not None:
+            self._remaining -= 1
+        return super().__next__()
+
+    def set_limit(self, limit: int | None, /) -> None:
+        self._remaining = limit
+
+    def mark_success(self) -> None:
+        super().mark_success()
+        self._backoffs_iter = self._iter_repeat_last(self._backoffs_iter)
+
+    @staticmethod
+    def _iter_repeat_last(source: Iterable[float]) -> Iterator[float]:
+        # Empty backoffs semantically mean "no backoffs", thus "no retries". For regular API calls,
+        # it means escalating after the first attempt if failed, which is fine. However, we cannot
+        # flood the API with requests with no backoffs in an ever-running non-escalating keep-alive.
+        # So, fall back to some minimal safety backoff: 1s.
+        lastseen: float = 1
+        for value in source:
+            if value is not None:
+                lastseen = value
+            yield lastseen
+        while True:
+            yield lastseen
+
+
+# We might not use all of them, but having them together at hand is helpful for debugging.
+class KeepaliveTimes(NamedTuple):
+    started: float  # when was our record timestamped (matches the payload in ISO UTC time)
+    refresh: float  # when to start refreshing in advance, at 50-60% lifetime
+    give_up: float  # when to give up and pause, at lifetime-10s or 80% lifetime
+    expires: float  # when standbys believe we are offline, at 100% lifetime by definition
+
+
 async def keepalive(
         *,
         namespace: references.Namespace,
         resource: references.Resource,
         identity: Identity,
         settings: configuration.OperatorSettings,
+        record_expired: aiotoggles.Toggle,
 ) -> NoReturn:
     """
     An ever-running coroutine to regularly send our own keep-alive status for the peers.
     """
+    loop = asyncio.get_running_loop()
     where = f"in {namespace!r}" if namespace else "cluster-wide"
+
+    # Track the retrying state across multiple attempts, while escalating with errors.
+    # However, the payload (our deadline) changes on every attempt using the freshest possible time.
+    retries = KeepaliveRetries(settings.networking.error_backoffs)
+
+    # The last posted record, as seen & treated by other peers. None means no single success yet.
+    posted: KeepaliveTimes | None = None
+
+    # Was there a preceding failure/deadline? Affects the log phrasing only, not the logic.
+    # Mainly for this case: when mandatory=True, we start paused but outage=False, then we resume.
+    outage = False
+
     try:
         while True:
-            try:
-                await touch(
-                    identity=identity,
-                    settings=settings,
-                    resource=resource,
-                    namespace=namespace,
-                )
-            except PEERING_TEMPORARY_ERRORS as e:
-                # Never retry instantly: the request's own retries can be disabled.
-                logger.warning(f"Keeping the peering alive {where} failed; "
-                               f"will retry in 1 second: {e!r}")
-                await asyncio.sleep(1)
-                continue
+            # Optional: sleep until the next scheduled attempt (respecting backoffs & Retry-After).
+            # so that we send the freshest possible timestamp in the payload. If not pre-slept here,
+            # it will pre-sleep inside the request, but the payload will be older than it could be.
+            # NB: strictly before the `actual` timestamps are captured!
+            # todo: simulate this config, see if it logs & sleeps as expected, the ts must be fresh
+            presleep = retries.get_presleep()
+            if presleep:
+                logger.debug(f"Keep-alive pre-sleeps {presleep}s.")  # todo: remove these logs, only for debugging
+            await asyncio.sleep(retries.get_presleep() or 0)
 
-            # How often do we update. Keep limited to avoid k8s api flooding.
-            # Should be slightly less than the lifetime, enough for a patch request to finish.
+            # Grant internal (API client's) attempts on every external (keep-alive's) cycle.
+            retries.set_limit(1)
+
+            # "Current" is what we are trying to post in this cycle, in at most one attempt.
+            # Timestamps are in the loop's time, though the value posted is the ISO UTC timestamp.
             # A little jitter is added to evenly distribute the keep-alives over time.
             lifetime = settings.peering.lifetime
-            duration = min(lifetime, max(1, lifetime - random.randint(5, 10)))
-            await asyncio.sleep(max(1, duration))
+            actual = KeepaliveTimes(
+                started=(now := loop.time()),
+                refresh=now + lifetime * random.randint(50, 60) / 100,
+                give_up=now + lifetime - min(10, lifetime / 5),
+                expires=now + lifetime,
+            )
+
+            # Whatever is the current backoff, cut at the safety margin (10s or 20% of lifetime) —
+            # the payload expires then, it makes no sense to post the expired payload anymore.
+            # if last_expires is not None and last_expires > curr_started:  # not yet expired?
+            if record_expired.is_off() and posted is not None:
+                deadline = min(posted.give_up, actual.give_up)  # even if in the past => timeout & pause instantly
+            else:
+                deadline = actual.give_up  # pre-paused or 1st time, the last deadline does not matter
+
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await touch(
+                        lifetime=lifetime,
+                        identity=identity,
+                        settings=settings,
+                        resource=resource,
+                        namespace=namespace,
+                        retries=retries,  # shared across attempts
+                    )
+
+                # If we were suspended and just woke up, escalate too, even if touch() passed.
+                # The payload could have been delivered, but it is expired by now.
+                # todo: is it needed? or do we just post a new payload asap? this branch adds extra hacky testing.
+                if loop.time() >= actual.give_up:
+                    raise TimeoutError("An internal timeout for success after deadline. Users do not see it.")
+
+            # We expect this: an exit after the 1st attempt without returning any fake response.
+            # Do nothing: go to the next iteration with newer timestamps. See `KeepaliveRetries`.
+            except KeepaliveRetriesExceeded:
+                pass
+
+            # Our last active record is about to expire in the eyes of the standby operators.
+            # They will activate soon. So, we must pause beforehand until our record refreshes.
+            # Note that aiohttp's I/O timeout errors are retried internally in api.request().
+            except TimeoutError:
+                # todo: reconsider: do not pause on code path (TimeoutError),
+                #               pause on the state instead (now >= deadline).
+                #               maybe recover in the same place with the same logic, too.
+                logger.debug("Peering has reached the deadline of the record expiration. Retrying.")  #todo: remove
+                if record_expired.is_off():
+                    logger.warning(f"Keep-alive {where} failed to refresh within the safety margin. "
+                                   "Pausing the streaming events intake.")
+                    await record_expired.turn_to(True)
+                outage = True  # affects the log phrasing at recovery, not the logic
+
+            else:
+                # todo: how do we deal with 404s? why did we suppress this before?
+                # 404s are non-retryable and escalate from API calls, but the keep-alive treats them as a semi-success.
+                # This would keep the backoffs from the past errors. Instead, reset the state as if patched normally.
+                retries.mark_success()
+
+                # Do some preparations for the resuming (if happening) strictly before the `posted=actual` update.
+                # "Skew" is an assumption of the clock skew between operators (should not be big for timed logic).
+                # "Wait" is the assumption of how fast our update reaches the standbys and they react (i.e., turn off).
+                assert posted is not actual, "Peering code is corrupted: calculate the delay before the rollover."
+                skew, wait = 2.0, 2.0  # the same for simplicity, but can differ (if later made configurable)
+                standbys_maybe_active = posted is None or loop.time() >= posted.expires - skew
+                resume_delay = wait if standbys_maybe_active else 0
+
+                # On success, remember the timestamps as seen and interpreted by other peers, but in our local time.
+                posted = actual
+
+                # Restore the normal functioning of the operator. But give the standbys some fair time to react.
+                # NB: We cannot log or say that we are resuming the events intake: there could be other blockers.
+                if record_expired.is_on():
+                    when = f"in {resume_delay:.1f} seconds" if resume_delay else "now"
+                    if outage:  # beware the different log levels
+                        logger.info(f"Keep-alive {where} has recovered from an outage; resuming {when}.")
+                    else:
+                        logger.debug(f"Keep-alive {where} has published the record; resuming {when}.")
+                    await asyncio.sleep(resume_delay)
+                    await record_expired.turn_to(False)
+                outage = False
+
+                # Sleep peacefully until the next graceful refresh.
+                # Skip the sleep if already past the refresh time, and go straight to new posting.
+                logger.debug(f"Keep-alive sleeps {actual.refresh - loop.time():.2f}s till refresh."
+                             f" The plan was {actual.refresh - actual.started:.2f}s.")  # todo: rephrase/remove?
+                await asyncio.sleep(actual.refresh - loop.time())
+
     finally:
+        # At exit, use the regular multi-retry backoffs, not the single-try keepalive ones.
+        # But continue the existing backoffs if they were started by the main cycle, in order to respect the server.
+        retries.set_limit(None)
         try:
-            await asyncio.shield(touch(
-                identity=identity,
-                settings=settings,
-                resource=resource,
-                namespace=namespace,
-                lifetime=0,
-            ))
+            # Only remove our record if we have posted one at all, and only if it is still alive.
+            # Cap the removal attempts at the record auto-expiration, no need to try beyond that.
+            if posted is not None and posted.expires > loop.time():
+                # todo: shield() protects against timeout. why is shield() here at all?
+                #       shielding explained here: https://github.com/nolar/kopf/issues/114
+                #       check if the issue remains at all: do e2e tests freeze after the previous e2e?
+                # NB: Timeout must be strictly inside shielding! Otherwise it is ignored.
+                await asyncio.shield(asyncio.wait_for(
+                    touch(
+                        identity=identity,
+                        settings=settings,
+                        resource=resource,
+                        namespace=namespace,
+                        lifetime=0,
+                        retries=retries,  # shared across attempts
+                    ),
+                    timeout=posted.expires - loop.time(),
+                ))
+        except TimeoutError:
+            logger.warning("Couldn't remove self from the peering. Ignoring. "
+                           "Our record has expired on its own.")
         except asyncio.CancelledError:
             pass  # cancellations are treated as normal exiting
         except Exception:
-            logger.exception(f"Couldn't remove self from the peering. Ignoring.")
+            logger.exception(f"Couldn't remove self from the peering. Ignoring. "
+                             "The keep-alive is exiting and can do nothing about it.")
 
 
 async def touch(
@@ -243,6 +427,7 @@ async def touch(
         resource: references.Resource,
         namespace: references.Namespace,
         lifetime: int | None = None,
+        retries: api.Retries | None = None,
 ) -> None:
     name = settings.peering.name
     peer = Peer(
@@ -259,6 +444,8 @@ async def touch(
         namespace=namespace,
         name=name,
         patch=patch,
+        retries=retries,
+        idempotent=True,  # the merge-patch only (re)sets the values; repeating it is harmless
         logger=logger,
         silent=True,
     )
@@ -285,6 +472,7 @@ async def clean(
         namespace=namespace,
         name=name,
         patch=patch,
+        idempotent=True,  # the merge-patch only removes the keys; repeating it is harmless
         logger=logger,
         silent=True,
     )

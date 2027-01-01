@@ -184,4 +184,4 @@ async def test_backoffs_are_passed_to_api(mocker, settings, logger):
         backoffs=[7, 8],
     )
 
-    assert post.call_args.kwargs['backoffs'] == [7, 8]
+    assert post.call_args.kwargs['retries']._backoffs == [7, 8]

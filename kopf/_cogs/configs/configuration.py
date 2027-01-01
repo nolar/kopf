@@ -165,19 +165,32 @@ class PeeringSettings:
     to avoid double-processing and double-handling of the resources.
     """
 
-    lifetime: int = 60
-    """
-    For how long (in seconds) the operator's record is considered actual
-    by other operators before assuming that the corresponding operator
-    is not functioning and the paused state should be re-evaluated.
+    _lifetime: int = 60
 
-    The peered operators will update their records as long as they are running,
-    slightly faster than their records expires (5-10 seconds earlier).
+    @property
+    def lifetime(self) -> int:
+        """
+        For how long (in seconds) the operator's record is considered actual
+        by other operators before assuming that the corresponding operator
+        is not functioning and the paused state should be re-evaluated.
 
-    Note that it is the lifetime of the current operator. For operators that
-    do not communicate their lifetime (broken?), it is always assumed to be
-    60 seconds regardless of this operator's configuration (a hard-coded value).
-    """
+        The peered operators will update their records as long as they
+        are running, at 50-60% of the lifetime measured from the record's
+        timestamp, leaving time to retry before the records expire.
+        The lifetime is rounded down to whole seconds, and must be at least 1s.
+
+        Note that it is the lifetime of the current operator. For operators that
+        do not communicate their lifetime (broken?), it is always assumed to be
+        60 seconds regardless of this operator's configuration (hard-coded).
+        """
+        return self._lifetime
+
+    @lifetime.setter
+    def lifetime(self, value: int) -> None:
+        lifetime = int(value)
+        if lifetime < 1:
+            raise ValueError(f"The peering lifetime must be at least 1 second, got {value!r}.")
+        self._lifetime = lifetime
 
     mandatory: bool = False
     """
@@ -547,6 +560,13 @@ class NetworkingSettings:
     """
     How many times and with which delays (seconds) to retry the API errors.
 
+    There is no safety flooring: zero means hitting the API with no backoff
+    and is interpreted as the developer's explicit intention (no safeguards).
+
+    In peering keep-alive, the last value is used eternally until success.
+    If that last or the only value is 0, it can cause API flooding.
+    For safety, never use 0, prefer 0.1 as the floor, but the choice is yours. 
+
     For more information on the API errors retrying, see :doc:`api-retrying`.
     """
 
@@ -561,12 +581,25 @@ class NetworkingSettings:
 
     Regardless of the setting, the retry-after is always the minimum backoff
     (the request attempt never awaits shorter than what the server asked for),
-    up to ``max_retry_after``.
+    within ``min_retry_after`` and ``max_retry_after``.
+    """
+
+    min_retry_after: float | None = 0.1
+    """
+    The shortest server-suggested retry-after to obey (in seconds).
+
+    Applies only to server-side retry-after headers, not to configured backoffs.
+
+    This is to prevent API flooding if the server responds with the past dates
+    (that is already the server's error, but we do not want to make it worse).
+    This should not happen normally. ``None`` disables the flooring.
     """
 
     max_retry_after: float | None = 5 * 60
     """
     The longest server-suggested retry-after to obey (in seconds).
+
+    Applies only to server-side retry-after headers, not to configured backoffs.
 
     Longer retry-after values are reduced to this limit, so that misinterpreted
     or misparsed server responses cannot stall the operator. This should not

@@ -41,29 +41,6 @@ import aiohttp
 TEXT_ERROR_MAX_SIZE = 256
 
 
-def get_retry_delay(
-        *,
-        backoff: float,
-        retry_after: int | None,
-        enforce_retry_after: bool,
-        max_retry_after: float | None,
-) -> float:
-    """
-    Apply a server-suggested delay to a local backoff.
-
-    The server-suggested delay is limited by ``max_retry_after`` (unless ``None``),
-    so that a misinterpreted or misparsed server response cannot stall the operator.
-    """
-    if retry_after is None:
-        return backoff
-    delay: float = retry_after
-    if max_retry_after is not None:
-        delay = max(0, min(delay, max_retry_after))
-    if enforce_retry_after:
-        return delay
-    return max(backoff, delay)
-
-
 def parse_retry_after(value: str | float | None) -> int | None:
     """
     Parse Retry-After seconds or an HTTP date without disrupting recovery.
@@ -161,7 +138,7 @@ class APIError(Exception):
         return self._payload.get('details') if isinstance(self._payload, dict) else None
 
     @property
-    def retry_after(self) -> int | None:
+    def retry_after(self) -> float | None:
         """
         The server-suggested delay before retrying, in seconds, if any.
 
