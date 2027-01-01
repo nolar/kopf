@@ -923,6 +923,19 @@ errors, e.g. HTTP 503 "Service Unavailable". The interval is taken from
 the ``Retry-After`` header, either in seconds or as an HTTP date, or from
 ``details.retryAfterSeconds`` in the response body.
 
+.. tip::
+    ``error_backoffs`` is an *iterable* of floats (in seconds). Normally,
+    it is a repeatable *sequence* of floats, such as a tuple or a list.
+    Such repeatable sequences are restarted on every failure independently.
+    However, it can be a single global *generator-iterator* that never depletes.
+    It can yield backoffs shared by all concurrent API requests based on some
+    global state, such as the health of the API server, with backoffs pointing
+    approximately to the expected recovery of that server for all requests
+    (potentially with a random jitter to avoid overloading on recovery).
+    The health of the API server is then polled in a background thread or task.
+    This scenario is supported and tested but demonstrating it remains
+    out of scope of this documentation as unnecessarily complicated.
+
 ``settings.networking.enforce_retry_after`` (boolean) tells Kopf what to do
 when its own backoff interval is longer than the server-requested interval.
 If ``True``, the server-provided interval will be used. If ``False`` (default),
